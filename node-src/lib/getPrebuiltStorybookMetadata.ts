@@ -1,0 +1,50 @@
+import { readFile } from 'jsonfile';
+
+import { Storybook } from '../types';
+import { builders } from './builders';
+import { viewLayers } from './viewLayers';
+
+/*
+  In Storybook 6.5+, when building a Storybook, a project.json file is generated,
+  containing metadata (sb builder, addons, viewLayer and viewLayer version) for the
+  particular setup.
+*/
+
+interface SBProjectJson {
+  addons: Record<string, { version: string; options: any }>;
+  builder?: string | { name: string };
+  framework: {
+    name: string;
+  };
+  storybookVersion: string;
+  storybookPackages?: Record<string, { version: string }>;
+}
+
+const getBuilder = (sbProjectJson: SBProjectJson): { name: string; packageVersion?: string } => {
+  const { builder, storybookPackages, storybookVersion } = sbProjectJson;
+  const name = typeof builder === 'string' ? builder : builder?.name;
+  return name
+    ? { name, packageVersion: storybookPackages?.[builders[name]]?.version }
+    : { name: 'webpack4', packageVersion: storybookVersion }; // the default builder for Storybook v6
+};
+
+export const getStorybookMetadataFromProjectJson = async (
+  projectJsonPath: string
+): Promise<Partial<Omit<Storybook, 'projectRoot'>>> => {
+  const sbProjectJson = (await readFile(projectJsonPath)) as SBProjectJson;
+  const viewLayerPackage = Object.keys(viewLayers).find(
+    (viewLayer) =>
+      viewLayers[viewLayer] === sbProjectJson.framework.name ||
+      viewLayer === sbProjectJson.framework.name
+  );
+  const builder = getBuilder(sbProjectJson);
+  const version =
+    sbProjectJson.storybookPackages && viewLayerPackage
+      ? sbProjectJson.storybookPackages[viewLayerPackage].version
+      : '';
+
+  return {
+    version,
+    builder,
+  };
+};
