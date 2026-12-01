@@ -1,0 +1,346 @@
+import path from 'path';
+import xxHashWasm from 'xxhash-wasm';
+
+import { Stats } from '../../../types';
+import {
+  collectTransitiveDependencies,
+  FileHash,
+  FilePath,
+  hasContentHash,
+  hashEntryIdentities,
+  TurboSnapFile,
+} from './graph';
+import { ManifestInput } from './manifestInput';
+import {
+  hashOutOfGraphFiles,
+  listConfigAndStaticFiles,
+  OutOfGraphFiles,
+  rollUpOutOfGraphFiles,
+} from './outOfGraphFiles';
+import { buildRollUpPath, normalizeStatsPath } from './paths';
+import { loadPnpRuntime } from './pnpRuntime';
+import { ProjectFiles } from './projectFiles';
+import { buildSkipRule, SkipReason } from './skippedFiles';
+import { locateOnDiskFiles, readStatsGraph } from './statsGraph';
+import { STORYBOOK_VERSION_KEY, StorybookFileKey } from './storybookFileKeys';
+import { collectStorybookFiles, FileAttribution } from './storybookFiles';
+import { resolveStorybookVersion } from './storybookVersion';
+import { hashStorySubtrees } from './storyHashes';
+
+type StorybookVersion = string;
+
+/**
+ * The TurboSnap manifest holds the hash of every file in the Storybook project and the dependencies
+ * of each file, along with the derived per-story, Storybook-config and whole-Storybook hashes. This
+ * is uploaded as a static file to S3 for debugging purposes.
+ */
+export interface TurboSnapManifest {
+  /* The rolled-up hash of the entire Storybook, covering every file located in the manifest. */
+  storybookHash: string;
+  /**
+   * A rolled-up hash for each Storybook-wide category: the `preview` subtree, the `storybookGlobals`
+   * roll-up, the `storybookConfigFiles`, `staticFiles` and `externals` out-of-graph sweeps, and the
+   * Storybook version (the plain version string, not a hash of it).
+   */
+  storybookConfigHashes: Map<StorybookFileKey, FileHash | StorybookVersion>;
+  /** Rolled-up hash per story file, covering only that story's own transitive subtree. */
+  storyFileHashes: Map<FilePath, FileHash>;
+  /**
+   * Which hashing home each real file landed in (story subtree, preview subtree, or the globals
+   * roll-up). A diagnostic record for the S3 manifest; it feeds no hash.
+   */
+  attribution: FileAttribution;
+  /**
+   * The per-file detail behind the out-of-graph roll-ups, serialized as the top-level
+   * `storybookConfigFiles`, `staticFiles` and `externals` maps.
+   */
+  outOfGraphFiles: OutOfGraphFiles;
+  /**
+   * The unpruned graph parsed from `preview-stats.json`, including synthetic transit nodes used by
+   * roll-ups. Synthetic nodes are omitted only when the manifest is serialized; files v2 skipped
+   * stay, hashed as `SKIPPED_HASH`, so the written graph keeps the edges that run through them.
+   */
+  files: Map<FilePath, TurboSnapFile>;
+  /**
+   * The on-disk files, in the graph or swept, that v2 skipped hashing, each with its reason; see
+   * `buildSkipRule`. A diagnostic record for the S3 manifest; it feeds no hash.
+   */
+  skippedFiles: Map<FilePath, SkipReason>;
+}
+
+/**
+ * The manifest shape written to disk: the whole-Storybook hash, the per-story hashes, the
+ * Storybook-config hashes, and the hash and dependencies of every source file.
+ *
+ * Note: This is a separate type than TurboSnapManifest because we're writing to a file and need to
+ * use JSON-safe types like arrays and objects instead of sets and maps.
+ */
+interface ManifestFile {
+  storybookHash: string;
+  storybookConfigHashes: Record<FilePath, FileHash | StorybookVersion>;
+  storybookConfigFiles: Record<FilePath, FileHash>;
+  staticFiles: Record<FilePath, FileHash>;
+  externals: Record<FilePath, FileHash>;
+  storyFiles: Record<FilePath, FileHash>;
+  attribution: Record<keyof FileAttribution, FilePath[]>;
+  files: Record<FilePath, { hash: FileHash; dependencies: FilePath[] }>;
+  skippedFiles: Record<FilePath, SkipReason>;
+}
+
+/**
+ * Thrown when a stories entry we recognize imports modules, but none of them is a story file on disk
+ * relative to the project root. This usually means Storybook was built in another directory than the
+ * one the CLI resolves the stats paths from, which the user fixes with `--storybook-base-dir`, so it
+ * is not reported as a CLI bug.
+ */
+export class StoryFilesNotFoundError extends Error {
+  constructor(public readonly projectRoot: string) {
+    super(
+      `Found no story files in the stats file for the project at ${projectRoot}. A stories entry imports modules, but none of them is a story file on disk under that directory. If Storybook was built in another directory, pass --storybook-base-dir <dir> pointing at it.`
+    );
+    this.name = 'StoryFilesNotFoundError';
+  }
+}
+
+/**
+ * Rolls the graph a stats file describes up into a TurboSnap manifest: the per-story hashes, the
+ * Storybook-wide hashes and the whole-Storybook gate. Reading the stats file is
+ * `readStatsGraph`'s job; everything here works in canonical paths.
+ *
+ * @param stats The stats file to parse.
+ * @param input Where the project is and what to read it with; see `ManifestInput`.
+ *
+ * @returns The manifest containing the file hashes, story file hashes, Storybook config file hashes,
+ * and Storybook hash.
+ *
+ * @throws {StoryFilesNotFoundError} When a stories entry we recognize imports modules, but none of
+ * them is a story file on disk.
+ * @throws {Error} When no stories entry we recognize imports anything, or for an E2E build, when no
+ * story file reaches a tracked file; see the checks below.
+ */
+export async function buildManifest(
+  stats: Stats,
+  input: ManifestInput
+): Promise<TurboSnapManifest> {
+  // Collect the graph and sweep inputs before asking Git which files are untracked. The sweep reads
+  // no dependency, so it goes first and reports a wrong config directory as such.
+  const swept = listConfigAndStaticFiles(input);
+  // Before anything resolves or reads a dependency, which under Plug'n'Play only its runtime can.
+  loadPnpRuntime(stats, input);
+  const graphFiles = locateOnDiskFiles(stats, input);
+  const skipRule = await buildSkipRule(input, [
+    ...graphFiles.values(),
+    ...swept.configTree,
+    ...swept.staticTree,
+  ]);
+  const {
+    files,
+    hashes,
+    storyFiles,
+    foundStoriesEntry,
+    globalRoots,
+    skippedFiles: skippedGraphFiles,
+    untracedSubtrees,
+  } = await readStatsGraph(stats, input, skipRule, graphFiles);
+  input.log.debug(`Found ${storyFiles.size} story files from preview-stats.json`);
+  // The Index compares each story by its key in both builds, so a manifest without story files would
+  // look unchanged for every story and recapture nothing.
+  if (storyFiles.size === 0) {
+    // Without a stories entry we recognize, the builder may name its entry in a way we don't know yet,
+    // which is ours to fix. The message leaves out the project root so all projects share one Sentry
+    // issue; the root is in the scope's context instead.
+    if (!foundStoriesEntry) {
+      throw new Error(
+        `Found no stories entry TurboSnap recognizes in the stats file, so it cannot tell which modules are story files.`
+      );
+    }
+    throw new StoryFilesNotFoundError(input.projectRoot);
+  }
+  // An E2E build's story files are generated and usually gitignored, so a story's hash only moves through
+  // the tracked files its edges reach. Without any, as when Vitest runs without
+  // chromaticPlugin({ turboSnap: true }), every story hashes the same on every build.
+  if (input.e2ePackage && !reachesTrackedFile(files, hashes, storyFiles)) {
+    throw new Error(
+      `Found no tracked files behind the story files of this E2E build. For Vitest, make sure you've enabled chromaticPlugin({ turboSnap: true }) in your Vitest configuration before running tests.`
+    );
+  }
+
+  const hasher = await xxHashWasm();
+  const { h64ToString } = hasher;
+  // Counted over every on-disk file once, so each roll-up sees the same copies; see buildRollUpPath.
+  const rollUpPath = buildRollUpPath(hashes.keys());
+  const storyFileHashes = hashStorySubtrees(files, hashes, storyFiles, rollUpPath, hasher);
+
+  const { storybookConfigHashes, attribution } = collectStorybookFiles(
+    files,
+    hashes,
+    storyFiles,
+    normalizeStatsPath(input.configDir, input.projectRoot),
+    globalRoots,
+    untracedSubtrees,
+    h64ToString,
+    rollUpPath
+  );
+  input.log.debug(
+    `Attributed ${attribution.previewSubtree.size} files to the preview config subtree`
+  );
+  input.log.debug(
+    `Found ${attribution.storybookGlobals.size} files in Storybook globals (files that could impact rendering across the entire Storybook)`
+  );
+
+  // Storybook's config directory, static assets and the user's externals are never bundler inputs, so
+  // nothing above can see them change. They get their own roll-ups; see rollUpOutOfGraphFiles.
+  const { files: outOfGraphFiles, skippedFiles: skippedSweptFiles } = await hashOutOfGraphFiles(
+    input,
+    skipRule,
+    swept
+  );
+
+  // The preview core runtime may not exist in the module graph, so no file hash can see a Storybook
+  // upgrade there. Track the version instead; it is a plain string, not a hash. A Storybook project
+  // resolves it from the config directory, so it runs after the sweep above has confirmed that
+  // directory holds a main config: a wrong config directory is then reported as such instead of as
+  // missing dependencies. An E2E build resolves its package from the project root instead.
+  storybookConfigHashes.set(STORYBOOK_VERSION_KEY, resolveStorybookVersion(input));
+
+  for (const [key, hash] of rollUpOutOfGraphFiles(outOfGraphFiles, h64ToString)) {
+    storybookConfigHashes.set(key, hash);
+  }
+  input.log.debug(
+    `Hashed ${outOfGraphFiles.staticFiles.size} static files in ${input.staticDirs.join(', ')}`
+  );
+  input.log.debug(
+    `Hashed ${outOfGraphFiles.storybookConfigFiles.size} storybook config files in ${input.configDir}`
+  );
+  input.log.debug(
+    `Hashed ${outOfGraphFiles.externals.size} external files from ${input.externals.length} --externals globs`
+  );
+  const skippedFiles = new Map([...skippedGraphFiles, ...skippedSweptFiles]);
+  input.log.debug(
+    `Skipped hashing ${skippedFiles.size} files; the manifest's skippedFiles lists each with its reason`
+  );
+
+  // The backend's top-level "did Storybook change at all?" gate: the key and hash of every story
+  // file plus every `storybookConfigHashes` entry, so additions, removals and renames are all visible
+  // before the backend drills into the maps.
+  const storybookHash = h64ToString(
+    hashEntryIdentities(storyFileHashes) + hashEntryIdentities(storybookConfigHashes)
+  );
+
+  return {
+    storybookHash,
+    storybookConfigHashes,
+    storyFileHashes,
+    attribution,
+    outOfGraphFiles,
+    files,
+    skippedFiles,
+  };
+}
+
+/**
+ * Converts the in-memory manifest (which uses Maps and Sets) into the JSON-safe shape written to
+ * disk. Used by writeManifest, and by tests that compare manifests.
+ *
+ * @param manifest The manifest to serialize.
+ *
+ * @returns The JSON-safe manifest object.
+ *
+ * @internal Exported only for its unit tests, which compare serialized manifests for equality.
+ */
+export function serializeManifest(manifest: TurboSnapManifest): ManifestFile {
+  return {
+    storybookHash: manifest.storybookHash,
+    storybookConfigHashes: sortByKey(Object.fromEntries(manifest.storybookConfigHashes)),
+    storybookConfigFiles: sortByKey(
+      Object.fromEntries(manifest.outOfGraphFiles.storybookConfigFiles)
+    ),
+    staticFiles: sortByKey(Object.fromEntries(manifest.outOfGraphFiles.staticFiles)),
+    externals: sortByKey(Object.fromEntries(manifest.outOfGraphFiles.externals)),
+    storyFiles: sortByKey(Object.fromEntries(manifest.storyFileHashes)),
+    attribution: sortByKey(
+      Object.fromEntries(
+        Object.entries(manifest.attribution).map(([key, filePaths]) => [
+          key,
+          [...filePaths].sort(comparePaths),
+        ])
+      )
+    ) as ManifestFile['attribution'],
+    files: sortByKey(serializeFiles(manifest.files)),
+    skippedFiles: sortByKey(Object.fromEntries(manifest.skippedFiles)),
+  };
+}
+
+/**
+ * Serializes the graph without its synthetic nodes: an empty hash means there is no file on disk. A
+ * skipped file keeps its sentinel hash and stays: it is a real file that a story can import tracked
+ * files through, so the written graph keeps that path visible.
+ *
+ * @param files The unpruned graph.
+ *
+ * @returns The graph of real files, each with its hash and the real files it depends on.
+ */
+function serializeFiles(files: Map<FilePath, TurboSnapFile>): ManifestFile['files'] {
+  const isRealFile = (filePath: FilePath) => Boolean(files.get(filePath)?.hash);
+
+  const serialized: ManifestFile['files'] = {};
+  for (const [filePath, file] of files) {
+    if (!isRealFile(filePath)) continue;
+    serialized[filePath] = {
+      hash: file.hash,
+      dependencies: [...file.dependencies]
+        .filter((dependency) => isRealFile(dependency))
+        .sort(comparePaths),
+    };
+  }
+  return serialized;
+}
+
+function reachesTrackedFile(
+  files: Map<FilePath, TurboSnapFile>,
+  hashes: Map<FilePath, FileHash>,
+  storyFiles: Set<FilePath>
+): boolean {
+  // The story file itself doesn't count: its bytes are generated, even when someone commits them.
+  return [...storyFiles].some((storyFile) =>
+    [...collectTransitiveDependencies(files, storyFile)].some(
+      (filePath) => filePath !== storyFile && hasContentHash(hashes, filePath)
+    )
+  );
+}
+
+function sortByKey<Value>(record: Record<string, Value>): Record<string, Value> {
+  return Object.fromEntries(Object.entries(record).sort(([a], [b]) => comparePaths(a, b)));
+}
+
+function comparePaths(a: FilePath, b: FilePath): number {
+  return a.localeCompare(b);
+}
+
+/**
+ * Locates the serialized Manifest inside a Storybook build directory. The Manifest lives in the
+ * internal `.chromatic` directory, which is excluded from the build upload and uploaded separately
+ * as build metadata.
+ *
+ * @param sourceDirectory The Storybook build output directory.
+ *
+ * @returns The absolute Manifest path.
+ */
+export function getManifestPath(sourceDirectory: string): string {
+  return path.join(sourceDirectory, '.chromatic', 'turbosnap-manifest.json');
+}
+
+/**
+ * Writes the entire manifest to a file. This is uploaded to S3 for debugging.
+ *
+ * @param manifest The manifest to write.
+ * @param manifestPath The path to write the manifest file to.
+ * @param projectFiles How to write the disk.
+ */
+export function writeManifest(
+  manifest: TurboSnapManifest,
+  manifestPath: string,
+  projectFiles: ProjectFiles
+) {
+  projectFiles.writeFile(manifestPath, JSON.stringify(serializeManifest(manifest)));
+}

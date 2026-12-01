@@ -1,0 +1,1148 @@
+/* eslint-disable max-lines */
+import dns from 'dns';
+import { execa as execaDefault, parseCommandString } from 'execa';
+import { rmSync } from 'fs';
+import jsonfile from 'jsonfile';
+import { confirm } from 'node-ask';
+import fetchDefault from 'node-fetch';
+import path from 'path';
+import { Readable } from 'stream';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+
+import { getGitInfo, run, runAll, shouldUploadMetadata } from '.';
+import * as git from './git/git';
+import * as checkPackageJson from './lib/checkPackageJson';
+import getEnvironment from './lib/getEnvironment';
+import parseArguments from './lib/parseArguments';
+import TestLogger from './lib/testLogger';
+import { patchModulePath } from './lib/testUtilities';
+import { uploadFiles } from './lib/uploadFiles';
+import { writeChromaticDiagnostics } from './lib/writeChromaticDiagnostics';
+import { Context } from './types';
+
+let announcedBuild;
+let publishedBuild;
+let mockBuildFeatures;
+
+vi.useFakeTimers();
+
+afterEach(() => {
+  // This would clear all existing timer functions
+  vi.clearAllTimers();
+  vi.clearAllMocks();
+});
+
+beforeEach(() => {
+  mockBuildFeatures = {
+    features: { uiTests: true, uiReview: true },
+    wasLimited: false,
+  };
+});
+
+vi.mock('dns');
+vi.mock('execa', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('execa')>();
+  return {
+    ...actual,
+    execa: vi.fn(() => Promise.resolve()),
+  };
+});
+
+const execa = vi.mocked(execaDefault);
+const fetch = vi.mocked(fetchDefault);
+const upload = vi.mocked(uploadFiles);
+
+vi.mock('jsonfile', async (importOriginal) => {
+  const originalModule = (await importOriginal()) as any;
+  return {
+    __esModule: true,
+    ...originalModule,
+    default: {
+      ...originalModule.default,
+      writeFile: vi.fn(() => Promise.resolve()),
+    },
+  };
+});
+
+vi.mock('node-ask');
+
+vi.mock('node-fetch', () => ({
+  default: vi.fn(async (url, { body } = {}) => ({
+    ok: true,
+    // TODO: refactor this function
+    // eslint-disable-next-line complexity, max-statements
+    json: async () => {
+      let query = '';
+      let variables: Record<string, any> = {};
+      try {
+        const data = JSON.parse(body);
+        query = data.query;
+        variables = data.variables;
+      } catch {
+        // Do nothing
+      }
+
+      if (url.match('npm.example.com')) {
+        return { 'dist-tags': { latest: '5.0.0' } };
+      }
+
+      // Authenticate
+      if (query?.match('CreateAppTokenMutation')) {
+        return { data: { appToken: 'token' } };
+      }
+      if (query?.match('CreateCLITokenMutation')) {
+        return { data: { cliToken: 'token' } };
+      }
+
+      if (query?.match('CLIAppInfo')) {
+        return { data: { app: { features: { isReactNativeApp: false } } } };
+      }
+
+      if (query?.match('AnnounceBuildMutation')) {
+        announcedBuild = variables.input;
+        return {
+          data: {
+            announceBuild: {
+              id: 'build-id',
+              number: 1,
+              status: 'ANNOUNCED',
+              app: {
+                turboSnapAvailability: 'APPLIED',
+              },
+            },
+          },
+        };
+      }
+
+      if (query?.match('PublishBuildMutation')) {
+        publishedBuild = {
+          id: variables.id,
+          ...variables.input,
+          storybookUrl: 'https://5d67dc0374b2e300209c41e7-pfkaemtlit.chromatic.com/',
+        };
+        return {
+          data: {
+            publishBuild: {
+              status: 'PUBLISHED',
+              storybookUrl: 'https://5d67dc0374b2e300209c41e7-pfkaemtlit.chromatic.com/',
+            },
+          },
+        };
+      }
+
+      if (query?.match('StartedBuildQuery')) {
+        return {
+          data: {
+            app: {
+              build: {
+                startedAt: Date.now(),
+              },
+            },
+          },
+        };
+      }
+
+      if (query?.match('VerifyBuildQuery')) {
+        return {
+          data: {
+            app: {
+              build: {
+                number: 1,
+                status: 'IN_PROGRESS',
+                specCount: 1,
+                componentCount: 1,
+                storybookUrl: 'https://5d67dc0374b2e300209c41e7-pfkaemtlit.chromatic.com/',
+                webUrl: 'http://test.com',
+                ...mockBuildFeatures,
+                app: {
+                  account: {
+                    billingUrl: 'https://foo.bar',
+                    exceededThreshold: false,
+                    paymentRequired: false,
+                    setupUrl: 'https://setup.com',
+                  },
+                },
+                tests: [
+                  {
+                    spec: { name: 'name', component: { displayName: 'component' } },
+                    parameters: { viewport: 320, viewportIsDefault: false },
+                    mode: { name: '320px' },
+                  },
+                ],
+                startedAt: Date.now(),
+              },
+            },
+          },
+        };
+      }
+
+      if (query?.match('SnapshotBuildQuery')) {
+        return {
+          data: {
+            app: { build: { status: 'PENDING', changeCount: 1, completedAt: 12_345 } },
+          },
+        };
+      }
+
+      if (query?.match('FirstCommittedAtQuery')) {
+        return { data: { app: { firstBuild: { committedAt: null } } } };
+      }
+
+      if (query?.match('HasBuildsWithCommitsQuery')) {
+        return { data: { app: { hasBuildsWithCommits: [] } } };
+      }
+
+      if (query?.match('BaselineCommitsQuery')) {
+        return {
+          data: {
+            app: {
+              baselineBuilds: [
+                {
+                  id: 'build-id',
+                  number: 1,
+                  status: 'PASSED',
+                  commit: 'baseline',
+                  committedAt: 1234,
+                  completedAt: 12_345,
+                  changeCount: 1,
+                },
+              ],
+            },
+          },
+        };
+      }
+
+      if (query?.match('UploadBuildMutation') || query?.match('UploadMetadataMutation')) {
+        const key = query?.match('UploadBuildMutation') ? 'uploadBuild' : 'uploadMetadata';
+        const contentTypes = {
+          html: 'text/html',
+          js: 'text/javascript',
+          json: 'application/json',
+          log: 'text/plain',
+          ts: 'text/typescript',
+          tsx: 'text/typescript',
+        };
+        return {
+          data: {
+            [key]: {
+              info: {
+                sentinelUrls: [],
+                targets: variables.files.map(({ filePath }) => ({
+                  contentType: contentTypes[filePath.split('.').at(-1)],
+                  fileKey: '',
+                  filePath,
+                  formAction: 'https://s3.amazonaws.com',
+                  formFields: {},
+                })),
+              },
+              userErrors: [],
+            },
+          },
+        };
+      }
+
+      if (query?.match('SkipBuildMutation')) {
+        return {
+          data: {
+            skipBuild: true,
+          },
+        };
+      }
+
+      if (query?.match('LastBuildQuery')) {
+        return {
+          data: {
+            app: {
+              isOnboarding: true,
+            },
+          },
+        };
+      }
+
+      throw new Error(query ? `Unknown Query: ${query}` : `Unmocked request to ${url}`);
+    },
+  })),
+}));
+
+const mockStats = {
+  modules: [
+    {
+      id: './src/foo.stories.js',
+      name: './src/foo.stories.js',
+      reasons: [{ moduleName: String.raw`./src sync ^\.\/(?:(?!\.)(?=.)[^/]*?\.stories\.js)$` }],
+    },
+    {
+      id: String.raw`./src sync ^\.\/(?:(?!\.)(?=.)[^/]*?\.stories\.js)$`,
+      name: String.raw`./src sync ^\.\/(?:(?!\.)(?=.)[^/]*?\.stories\.js)$`,
+      reasons: [{ moduleName: './storybook-stories.js' }],
+    },
+  ],
+};
+const mockStatsFile = Readable.from([JSON.stringify(mockStats)]);
+
+vi.mock('./tasks/readStatsFile', () => ({
+  readStatsFile: () => Promise.resolve(mockStats),
+}));
+
+vi.mock('fs', async (importOriginal) => {
+  const originalModule = (await importOriginal()) as any;
+  return {
+    pathExists: async () => true,
+    mkdirSync: vi.fn(),
+    rmSync: vi.fn(),
+    readFileSync: originalModule.readFileSync,
+    writeFileSync: vi.fn(),
+    createReadStream: vi.fn(() => mockStatsFile),
+    createWriteStream: originalModule.createWriteStream,
+    readdirSync: vi.fn(() => ['iframe.html', 'index.html', 'preview-stats.json']),
+    stat: originalModule.stat,
+    statSync: vi.fn((path) => {
+      const fsStatSync = originalModule.createWriteStream;
+      if (path.endsWith('/package.json')) return fsStatSync(path); // for meow
+      return { isDirectory: () => false, size: 42 };
+    }),
+    existsSync: vi.fn((path) => {
+      // No chromatic config file exists in the test environment
+      if (String(path).startsWith('chromatic.config.json')) return false;
+      return true;
+    }),
+    access: vi.fn((_path, callback) => Promise.resolve(callback(undefined))),
+  };
+});
+
+vi.mock('./git/git', () => ({
+  hasPreviousCommit: () => Promise.resolve(true),
+  getCommit: vi.fn(),
+  getBranch: vi.fn(() => Promise.resolve('branch')),
+  getSlug: vi.fn(),
+  getVersion: () => Promise.resolve('2.24.1'),
+  getChangedFiles: () => Promise.resolve(['src/foo.stories.js']),
+  getRepositoryRoot: () => Promise.resolve(process.cwd()),
+  getUncommittedHash: vi.fn(() => Promise.resolve('abc123')),
+  getUserEmail: () => Promise.resolve('test@test.com'),
+  getRepositoryCreationDate: () => Promise.resolve(new Date('2024-11-01')),
+  getStorybookCreationDate: () => Promise.resolve(new Date('2025-11-01')),
+  getNumberOfComitters: () => Promise.resolve(17),
+  getCommittedFileCount: () => Promise.resolve(100),
+  isClean: vi.fn(),
+  isUpToDate: vi.fn(),
+  getUpdateMessage: vi.fn(),
+  findMergeBase: vi.fn(),
+  checkout: vi.fn(),
+  checkoutPrevious: vi.fn(),
+  discardChanges: vi.fn(),
+  getCloneDepth: () => Promise.resolve('full'),
+  getCloneFilter: () => Promise.resolve('full'),
+  getShallowBoundaryCommits: () => Promise.resolve([]),
+}));
+
+vi.mock('./git/getParentCommits', () => ({
+  getParentCommits: () => Promise.resolve({ ancestorCommits: ['baseline'], visitedCommits: [] }),
+}));
+
+vi.mock('./lib/installDependencies', () => ({
+  installDependencies: vi.fn(() => Promise.resolve('')),
+}));
+
+const getCommit = vi.mocked(git.getCommit);
+const getBranch = vi.mocked(git.getBranch);
+const getSlug = vi.mocked(git.getSlug);
+const isClean = vi.mocked(git.isClean);
+const isUpToDate = vi.mocked(git.isUpToDate);
+const findMergeBase = vi.mocked(git.findMergeBase);
+const checkout = vi.mocked(git.checkout);
+const checkoutPrevious = vi.mocked(git.checkoutPrevious);
+const expectSkipNoProjectToken = (ctx: ReturnType<typeof getContext>) => {
+  expect(ctx.exitCode).toBe(0);
+  expect(ctx.testLogger.warnings[0]).toMatch(
+    /Skipping Chromatic build locally because --skip is enabled, but no project token was available, so no build was reported to Chromatic. This may leave the Chromatic GitHub checks pending./
+  );
+  expect(ctx.testLogger.errors).toEqual([]);
+};
+
+vi.mock('./lib/emailHash');
+
+vi.mock('./lib/getHasRouter');
+
+vi.mock('./lib/getFileHashes', () => ({
+  getFileHashes: ({ files }: { files: string[] }) =>
+    Promise.resolve(Object.fromEntries(files.map((f) => [f, 'hash']))),
+}));
+
+vi.mock('./lib/getPackageManager', () => ({
+  getPackageManagerName: () => Promise.resolve('pnpm'),
+  getPackageManagerRunCommand: (args) => Promise.resolve(`pnpm run ${args.join(' ')}`),
+}));
+
+vi.mock('./lib/getStorybookInfo', () => ({
+  default: (_deps, projectRoot) => ({
+    version: '5.1.0',
+    addons: [],
+    projectRoot,
+    configDir: path.resolve(projectRoot, '.storybook'),
+    staticDirs: [],
+  }),
+}));
+
+vi.mock('./lib/uploadFiles');
+
+vi.mock('./lib/spawn', () => ({ default: () => Promise.resolve('https://npm.example.com') }));
+
+let processEnvironment;
+beforeEach(() => {
+  processEnvironment = process.env;
+  process.env = {
+    DISABLE_LOGGING: 'true',
+    CHROMATIC_PROJECT_TOKEN: undefined,
+  };
+  execa.mockReset();
+  execa.mockResolvedValue({ all: '1.2.3' } as any);
+  getCommit.mockResolvedValue({
+    commit: 'commit',
+    committedAt: 1234,
+    committerEmail: 'test@test.com',
+    committerName: 'tester',
+  });
+  getBranch.mockResolvedValue('branch');
+  getSlug.mockResolvedValue('user/repo');
+  isClean.mockResolvedValue(true);
+  isUpToDate.mockResolvedValue(true);
+  findMergeBase.mockResolvedValue('mergebasesha');
+  checkout.mockResolvedValue('');
+  checkoutPrevious.mockResolvedValue('');
+});
+afterEach(() => {
+  process.env = processEnvironment;
+});
+
+const getContext = (argv: string[]): Context & { testLogger: TestLogger } => {
+  const testLogger = new TestLogger();
+  return {
+    title: '',
+    env: getEnvironment(),
+    log: testLogger,
+    testLogger,
+    sessionId: ':sessionId',
+    packageJson: {
+      scripts: {
+        storybook: 'start-storybook -p 1337',
+        otherStorybook: 'start-storybook -p 7070',
+        notStorybook: 'lint',
+        'build-storybook': 'build-storybook',
+        otherBuildStorybook: 'build-storybook',
+      },
+    },
+    packagePath: '',
+    statsPath: 'preview-stats.json',
+    options: {},
+    ...parseArguments(argv),
+  } as any;
+};
+
+it('fails on missing project token', async () => {
+  const ctx = getContext([]);
+  ctx.env.CHROMATIC_PROJECT_TOKEN = '';
+  await runAll(ctx);
+  expect(ctx.exitCode).toBe(254);
+  expect(ctx.testLogger.errors[0]).toMatch(/Missing project token/);
+});
+
+it('returns 0 with a warning when skip is enabled and project token is missing', async () => {
+  const ctx = getContext(['--skip']);
+  ctx.env.CHROMATIC_PROJECT_TOKEN = '';
+  await runAll(ctx);
+  expectSkipNoProjectToken(ctx);
+});
+
+it('returns 0 with a warning when skip matches the current branch and project token is missing', async () => {
+  getBranch.mockResolvedValue('dependabot/npm-and-yarn/storybook-8');
+  const ctx = getContext(['--skip=dependabot/**']);
+  ctx.env.CHROMATIC_PROJECT_TOKEN = '';
+  await runAll(ctx);
+  expectSkipNoProjectToken(ctx);
+});
+
+it('fails on missing project token when skip does not match the current branch', async () => {
+  getBranch.mockResolvedValue('feature/my-branch');
+  const ctx = getContext(['--skip=dependabot/**']);
+  ctx.env.CHROMATIC_PROJECT_TOKEN = '';
+  await runAll(ctx);
+  expect(ctx.exitCode).toBe(254);
+  expect(ctx.testLogger.errors[0]).toMatch(/Missing project token/);
+});
+
+it('fails on missing project token when branch lookup fails during skip preflight', async () => {
+  getCommit.mockRejectedValueOnce(new Error('git failed'));
+  const ctx = getContext(['--skip=dependabot/**']);
+  ctx.env.CHROMATIC_PROJECT_TOKEN = '';
+  await runAll(ctx);
+  expect(ctx.exitCode).toBe(254);
+  expect(ctx.testLogger.errors[0]).toMatch(/Missing project token/);
+});
+
+// Note this tests options errors, but not fatal task or runtime errors.
+it('passes options error to experimental_onTaskError', async () => {
+  const ctx = getContext([]);
+  ctx.extraOptions = {
+    experimental_onTaskError: vi.fn(),
+  };
+
+  ctx.env.CHROMATIC_PROJECT_TOKEN = '';
+  await runAll(ctx);
+
+  expect(ctx.extraOptions?.experimental_onTaskError).toHaveBeenCalledWith(
+    expect.anything(), // Context
+    expect.objectContaining({
+      formattedError: expect.stringContaining('Missing project token'), // Long formatted error fatalError https://github.com/chromaui/chromatic-cli/blob/217e77671179748eb4ddb8becde78444db93d067/node-src/ui/messages/errors/fatalError.ts#L11
+      originalError: expect.any(Error),
+    })
+  );
+});
+
+it('runs in simple situations', async () => {
+  const ctx = getContext(['--project-token=asdf1234']);
+  await runAll(ctx);
+
+  expect(ctx.exitCode).toBe(1);
+  expect({ ...announcedBuild, ...publishedBuild }).toMatchObject({
+    branch: 'branch',
+    commit: 'commit',
+    committedAt: new Date(1234).toISOString(),
+    parentCommits: ['baseline'],
+    fromCI: false,
+    packageVersion: expect.any(String),
+    storybookVersion: '5.1.0',
+    committerEmail: 'test@test.com',
+    committerName: 'tester',
+    storybookUrl: 'https://5d67dc0374b2e300209c41e7-pfkaemtlit.chromatic.com/',
+  });
+});
+
+it('reports each distinct GraphQL error when the index returns several', async () => {
+  const graphqlError = {
+    path: ['announceBuild'],
+    locations: [{ line: 2, column: 3 }],
+    extensions: { code: 'INTERNAL_SERVER_ERROR' },
+  };
+  const errors = [
+    { ...graphqlError, message: 'First problem' },
+    { ...graphqlError, message: 'First problem' },
+    // Validation errors have no path or locations
+    { message: 'Other problem', extensions: { code: 'GRAPHQL_VALIDATION_FAILED' } },
+  ];
+  const defaultFetch = fetch.getMockImplementation();
+  if (!defaultFetch) throw new Error('node-fetch is not mocked');
+  fetch.mockImplementation(async (url, init) => {
+    if (!String(init?.body).includes('AnnounceBuildMutation')) return defaultFetch(url, init);
+    return { ok: true, json: async () => ({ errors }) } as any;
+  });
+  onTestFinished(() => {
+    fetch.mockImplementation(defaultFetch);
+  });
+
+  const ctx = getContext(['--project-token=asdf1234']);
+  await runAll(ctx);
+
+  expect(ctx.exitCode).toBe(202); // GRAPHQL_ERROR
+  const [message] = ctx.testLogger.errors;
+  expect(message.match(/INTERNAL_SERVER_ERROR: First problem/g)).toHaveLength(1);
+  expect(message).toContain('GRAPHQL_VALIDATION_FAILED: Other problem');
+});
+
+describe('with patch builds', () => {
+  it('checks out the merge base before gathering git info', async () => {
+    const callOrder: string[] = [];
+    checkout.mockImplementation(async () => {
+      callOrder.push('checkout');
+      return '';
+    });
+    getCommit.mockImplementation(async () => {
+      callOrder.push('getCommit');
+      return {
+        commit: 'commit',
+        committedAt: 1234,
+        committerEmail: 'test@test.com',
+        committerName: 'tester',
+      };
+    });
+
+    const ctx = getContext(['--project-token=asdf1234', '--patch-build=feature...main']);
+    await runAll(ctx);
+
+    expect(checkout).toHaveBeenCalledWith(expect.anything(), 'mergebasesha');
+    expect(callOrder.indexOf('checkout')).toBeLessThan(callOrder.indexOf('getCommit'));
+  });
+
+  it('restores the original branch even when a later step fails', async () => {
+    getCommit.mockRejectedValue(new Error('boom'));
+
+    const ctx = getContext(['--project-token=asdf1234', '--patch-build=feature...main']);
+    await runAll(ctx);
+
+    expect(checkout).toHaveBeenCalledWith(expect.anything(), 'mergebasesha');
+    expect(checkoutPrevious).toHaveBeenCalled();
+  });
+});
+
+it('supports projectId + userToken', async () => {
+  const ctx = getContext([]);
+  ctx.env.CHROMATIC_PROJECT_TOKEN = '';
+  ctx.extraOptions = { projectId: 'project-id', userToken: 'user-token' };
+  await runAll(ctx);
+  expect(ctx.exitCode).toBe(1);
+});
+
+it('returns 0 with exit-zero-on-changes', async () => {
+  const ctx = getContext(['--project-token=asdf1234', '--exit-zero-on-changes']);
+  await runAll(ctx);
+  expect(ctx.exitCode).toBe(0);
+});
+
+it('returns 0 with exit-once-uploaded', async () => {
+  const ctx = getContext(['--project-token=asdf1234', '--exit-once-uploaded']);
+  await runAll(ctx);
+  expect(ctx.exitCode).toBe(0);
+});
+
+it('returns 0 when the build is publish only', async () => {
+  mockBuildFeatures = {
+    features: { uiTests: false, uiReview: false },
+    wasLimited: false,
+  };
+  const ctx = getContext(['--project-token=asdf1234']);
+  await runAll(ctx);
+  expect(ctx.exitCode).toBe(0);
+});
+
+it('should exit with code 0 when the current branch is skipped', async () => {
+  const ctx = getContext(['--project-token=asdf1234', '--skip=branch']);
+  await runAll(ctx);
+  expect(ctx.exitCode).toBe(0);
+});
+
+it('should exit with code 6 and stop the build when abortSignal is aborted', async () => {
+  const abortSignal = AbortSignal.abort(new Error('Build canceled'));
+  const ctx = getContext(['--project-token=asdf1234']);
+  ctx.extraOptions = { experimental_abortSignal: abortSignal };
+  await runAll(ctx);
+  expect(ctx.exitCode).toBe(6);
+  expect(uploadFiles).not.toHaveBeenCalled();
+});
+
+it('calls out to npm build script passed and uploads files', async () => {
+  const ctx = getContext(['--project-token=asdf1234', '--build-script-name=build-storybook']);
+  await runAll(ctx);
+
+  expect(execa).toHaveBeenCalledWith(
+    expect.any(String),
+    expect.arrayContaining(['build-storybook']),
+    expect.objectContaining({})
+  );
+
+  expect(ctx.exitCode).toBe(1);
+  expect(uploadFiles).toHaveBeenCalledWith(
+    expect.any(Object),
+    [
+      {
+        contentHash: 'hash',
+        contentLength: 42,
+        contentType: 'text/html',
+        fileKey: '',
+        filePath: 'iframe.html',
+        formAction: 'https://s3.amazonaws.com',
+        formFields: {},
+        localPath: expect.stringMatching(/\/iframe\.html$/),
+        targetPath: 'iframe.html',
+      },
+      {
+        contentHash: 'hash',
+        contentLength: 42,
+        contentType: 'text/html',
+        fileKey: '',
+        filePath: 'index.html',
+        formAction: 'https://s3.amazonaws.com',
+        formFields: {},
+        localPath: expect.stringMatching(/\/index\.html$/),
+        targetPath: 'index.html',
+      },
+    ],
+    expect.any(Function)
+  );
+});
+
+it('skips building and uploads directly with storybook-build-dir', async () => {
+  const ctx = getContext(['--project-token=asdf1234', '--storybook-build-dir=dirname']);
+  await runAll(ctx);
+  expect(ctx.exitCode).toBe(1);
+  expect(execa).not.toHaveBeenCalled();
+  expect(uploadFiles).toHaveBeenCalledWith(
+    expect.any(Object),
+    [
+      {
+        contentHash: 'hash',
+        contentLength: 42,
+        contentType: 'text/html',
+        fileKey: '',
+        filePath: 'iframe.html',
+        formAction: 'https://s3.amazonaws.com',
+        formFields: {},
+        localPath: expect.stringMatching(/\/iframe\.html$/),
+        targetPath: 'iframe.html',
+      },
+      {
+        contentHash: 'hash',
+        contentLength: 42,
+        contentType: 'text/html',
+        fileKey: '',
+        filePath: 'index.html',
+        formAction: 'https://s3.amazonaws.com',
+        formFields: {},
+        localPath: expect.stringMatching(/\/index\.html$/),
+        targetPath: 'index.html',
+      },
+    ],
+    expect.any(Function)
+  );
+});
+
+it.each(['playwright', 'cypress', 'vitest'])('builds with $0 with --%s', async (e2ePackage) => {
+  const binPath = `path/to/@chromatic-com/${e2ePackage}/bin/build-archive-storybook`;
+  const revertPatch = patchModulePath(
+    `@chromatic-com/${e2ePackage}/bin/build-archive-storybook`,
+    binPath
+  );
+  onTestFinished(revertPatch);
+
+  const ctx = getContext(['--project-token=asdf1234', `--${e2ePackage}`]);
+  await runAll(ctx);
+  const [cmd, ...args] = parseCommandString(`node ${binPath} --output-dir=${ctx.sourceDir}`);
+  expect(execa).toHaveBeenCalledWith(cmd, args, expect.objectContaining({}));
+  expect(ctx.exitCode).toBe(1);
+});
+
+it('passes autoAcceptChanges to the index', async () => {
+  const ctx = getContext(['--project-token=asdf1234', '--auto-accept-changes']);
+  await runAll(ctx);
+  expect(announcedBuild).toMatchObject({ autoAcceptChanges: true });
+});
+
+it('passes autoAcceptChanges to the index based on branch', async () => {
+  await runAll(getContext(['--project-token=asdf1234', '--auto-accept-changes=branch']));
+  expect(announcedBuild).toMatchObject({ autoAcceptChanges: true });
+
+  await runAll(getContext(['--project-token=asdf1234', '--auto-accept-changes=wrong-branch']));
+  expect(announcedBuild).toMatchObject({ autoAcceptChanges: false });
+});
+
+it('uses custom DNS server if provided', async () => {
+  const ctx = getContext(['--project-token=asdf1234']);
+  ctx.env.CHROMATIC_DNS_SERVERS = ['1.2.3.4'];
+  await runAll(ctx);
+  expect(dns.setServers).toHaveBeenCalledWith(['1.2.3.4']);
+  // fetch is mocked, so call the agent's lookup ourselves to check it resolves through `dns`.
+  (fetch as any).mock.calls[0][1].agent.options.lookup('index.chromatic.com', {}, vi.fn());
+  expect(dns.resolve).toHaveBeenCalledWith('index.chromatic.com', expect.any(Function));
+});
+
+describe('with TurboSnap', () => {
+  it('provides onlyStoryFiles to build', async () => {
+    const ctx = getContext(['--project-token=asdf1234', '--only-changed']);
+    await runAll(ctx);
+
+    expect(ctx.exitCode).toBe(1);
+    expect(ctx.onlyStoryFiles).toEqual(['./src/foo.stories.js']);
+    expect(publishedBuild.onlyStoryFiles).toEqual(['./src/foo.stories.js']);
+  });
+});
+
+describe('in CI', () => {
+  it('detects standard CI environments', async () => {
+    process.env = { CI: 'true', DISABLE_LOGGING: 'true' };
+    const ctx = getContext(['--project-token=asdf1234']);
+    await runAll(ctx);
+    expect(ctx.exitCode).toBe(1);
+    expect(announcedBuild).toMatchObject({
+      fromCI: true,
+    });
+    expect(ctx.options.interactive).toBe(false);
+  });
+
+  it('detects CI passed as option', async () => {
+    process.env = { DISABLE_LOGGING: 'true' };
+    const ctx = getContext(['--project-token=asdf1234', '--ci']);
+    await runAll(ctx);
+    expect(ctx.exitCode).toBe(1);
+    expect(announcedBuild).toMatchObject({
+      fromCI: true,
+    });
+    expect(ctx.options.interactive).toBe(false);
+  });
+
+  it('detects Netlify CI', async () => {
+    process.env = { REPOSITORY_URL: 'foo', DISABLE_LOGGING: 'true' };
+    process.stdout.isTTY = false; // vitest 2.0+ adds this property
+
+    const ctx = getContext(['--project-token=asdf1234']);
+    await runAll(ctx);
+    expect(ctx.exitCode).toBe(1);
+    expect(announcedBuild).toMatchObject({
+      fromCI: true,
+    });
+    expect(ctx.options.interactive).toBe(false);
+  });
+
+  it('detects Travis PR build, external', async () => {
+    process.env = {
+      CI: 'true',
+      TRAVIS_EVENT_TYPE: 'pull_request',
+      TRAVIS_PULL_REQUEST_SLUG: 'a',
+      TRAVIS_REPO_SLUG: 'b',
+      TRAVIS_PULL_REQUEST_SHA: 'travis-commit',
+      TRAVIS_PULL_REQUEST_BRANCH: 'travis-branch',
+      DISABLE_LOGGING: 'true',
+    };
+    getCommit.mockReturnValue(
+      Promise.resolve({
+        commit: 'travis-commit',
+        committedAt: 1234,
+        committerEmail: 'test@test.com',
+        committerName: 'tester',
+      })
+    );
+    const ctx = getContext(['--project-token=asdf1234']);
+    await runAll(ctx);
+    expect(ctx.exitCode).toBe(1);
+    expect(announcedBuild).toMatchObject({
+      commit: 'travis-commit',
+      branch: 'travis-branch',
+      fromCI: true,
+    });
+    expect(ctx.options.interactive).toBe(false);
+    expect(ctx.testLogger.warnings.length).toBe(0);
+  });
+
+  it('detects Travis PR build, internal', async () => {
+    process.env = {
+      CI: 'true',
+      TRAVIS_EVENT_TYPE: 'pull_request',
+      TRAVIS_PULL_REQUEST_SLUG: 'a',
+      TRAVIS_REPO_SLUG: 'a',
+      TRAVIS_PULL_REQUEST_SHA: 'travis-commit',
+      TRAVIS_PULL_REQUEST_BRANCH: 'travis-branch',
+      DISABLE_LOGGING: 'true',
+    };
+    getCommit.mockReturnValue(
+      Promise.resolve({
+        commit: 'travis-commit',
+        committedAt: 1234,
+        committerEmail: 'test@test.com',
+        committerName: 'tester',
+      })
+    );
+    const ctx = getContext(['--project-token=asdf1234']);
+    await runAll(ctx);
+    expect(ctx.exitCode).toBe(1);
+    expect(announcedBuild).toMatchObject({
+      commit: 'travis-commit',
+      branch: 'travis-branch',
+      fromCI: true,
+    });
+    expect(ctx.options.interactive).toBe(false);
+    expect(ctx.testLogger.warnings.length).toBe(1);
+    expect(ctx.testLogger.warnings[0]).toMatch(
+      /Running on a Travis PR build from an internal branch/
+    );
+  });
+});
+
+it('checks for updates', async () => {
+  const ctx = getContext(['--project-token=asdf1234']);
+  ctx.pkg.version = '4.3.2';
+  await runAll(ctx);
+  expect(ctx.exitCode).toBe(1);
+  expect(ctx.testLogger.warnings[0]).toMatch('Using outdated package');
+  expect(fetch).toHaveBeenCalledWith(`https://npm.example.com/${ctx.pkg.name}`, expect.anything());
+});
+
+it('prompts you to add a script to your package.json', async () => {
+  process.stdout.isTTY = true; // enable interactive mode
+  const ctx = getContext(['--project-token=asdf1234']);
+  await runAll(ctx);
+  expect(ctx.exitCode).toBe(1);
+  expect(confirm).toHaveBeenCalled();
+});
+
+it('does not propmpt you to add a script to your package.json for E2E builds', async () => {
+  const ctx = getContext(['--project-token=asdf1234', '--playwright']);
+  await runAll(ctx);
+  const spy = vi.spyOn(checkPackageJson, 'default');
+  expect(spy).not.toHaveBeenCalled();
+  expect(confirm).not.toHaveBeenCalled();
+});
+
+it('ctx should be JSON serializable', async () => {
+  const ctx = getContext(['--project-token=asdf1234']);
+  expect(() => writeChromaticDiagnostics(ctx)).not.toThrow();
+});
+
+it('should write context to chromatic-diagnostics.json if --diagnostics-file is passed', async () => {
+  const ctx = getContext(['--project-token=asdf1234', '--diagnostics-file']);
+  await runAll(ctx);
+  expect(jsonfile.writeFile).toHaveBeenCalledWith(
+    'chromatic-diagnostics.json',
+    expect.objectContaining({
+      flags: expect.objectContaining({
+        diagnosticsFile: '',
+      }),
+      options: expect.objectContaining({
+        projectToken: undefined, // redacted
+      }),
+    }),
+    { spaces: 2 }
+  );
+});
+
+it('should not write context to chromatic-diagnostics.json if --diagnostics-file is not passed', async () => {
+  const ctx = getContext(['--project-token=asdf1234']);
+  await runAll(ctx);
+  expect(jsonfile.writeFile).not.toHaveBeenCalled();
+});
+
+it('should upload metadata files if --upload-metadata is passed', async () => {
+  const ctx = getContext([
+    '--project-token=asdf1234',
+    '--output-dir=storybook-out',
+    '--upload-metadata',
+    '--only-changed',
+  ]);
+  await runAll(ctx);
+  expect(upload.mock.calls.at(-1)?.[1]).toEqual(
+    expect.arrayContaining([
+      {
+        contentLength: expect.any(Number),
+        contentType: 'text/typescript',
+        fileKey: '',
+        filePath: '.chromatic/main.ts',
+        formAction: 'https://s3.amazonaws.com',
+        formFields: {},
+        localPath: '.storybook/main.ts',
+        targetPath: '.chromatic/main.ts',
+      },
+      {
+        contentLength: expect.any(Number),
+        contentType: 'application/json',
+        fileKey: '',
+        filePath: '.chromatic/preview-stats.trimmed.json',
+        formAction: 'https://s3.amazonaws.com',
+        formFields: {},
+        localPath: 'storybook-out/preview-stats.trimmed.json',
+        targetPath: '.chromatic/preview-stats.trimmed.json',
+      },
+      {
+        contentLength: expect.any(Number),
+        contentType: 'text/typescript',
+        fileKey: '',
+        filePath: '.chromatic/preview.ts',
+        formAction: 'https://s3.amazonaws.com',
+        formFields: {},
+        localPath: '.storybook/preview.ts',
+        targetPath: '.chromatic/preview.ts',
+      },
+      {
+        contentLength: expect.any(Number),
+        contentType: 'text/html',
+        fileKey: '',
+        filePath: '.chromatic/index.html',
+        formAction: 'https://s3.amazonaws.com',
+        formFields: {},
+        localPath: expect.any(String),
+        targetPath: '.chromatic/index.html',
+      },
+    ])
+  );
+});
+
+describe('log file cleanup', () => {
+  it('removes the temporary log file after uploading metadata', async () => {
+    const ctx = getContext(['--project-token=asdf1234', '--upload-metadata', '--only-changed']);
+    await runAll(ctx);
+    expect(ctx.testLogger.removeLogFile).toHaveBeenCalled();
+  });
+
+  it('keeps an explicitly configured log file after uploading metadata', async () => {
+    const ctx = getContext([
+      '--project-token=asdf1234',
+      '--upload-metadata',
+      '--only-changed',
+      '--log-file=custom.log',
+    ]);
+    await runAll(ctx);
+    expect(ctx.testLogger.removeLogFile).not.toHaveBeenCalled();
+  });
+});
+
+describe('diagnostics file cleanup', () => {
+  it('removes the temporary diagnostics file after uploading metadata', async () => {
+    const ctx = getContext(['--project-token=asdf1234', '--upload-metadata', '--only-changed']);
+    await runAll(ctx);
+    expect(rmSync).toHaveBeenCalledWith('chromatic-diagnostics.json', { force: true });
+  });
+
+  it('keeps an explicitly configured diagnostics file after uploading metadata', async () => {
+    const ctx = getContext([
+      '--project-token=asdf1234',
+      '--upload-metadata',
+      '--only-changed',
+      '--diagnostics-file=custom.json',
+    ]);
+    await runAll(ctx);
+    expect(rmSync).not.toHaveBeenCalled();
+  });
+
+  it('keeps the default log and diagnostics files when --debug is set', async () => {
+    const ctx = getContext(['--project-token=asdf1234', '--debug', '--only-changed']);
+    await runAll(ctx);
+    expect(rmSync).not.toHaveBeenCalled();
+    expect(ctx.testLogger.removeLogFile).not.toHaveBeenCalled();
+  });
+});
+
+describe('shouldUploadMetadata', () => {
+  const publishedBuild = { storybookUrl: 'https://sample-storybook.dev-chromatic.com' };
+
+  it('uploads when --upload-metadata is explicitly enabled', () => {
+    const ctx = {
+      options: { uploadMetadata: true },
+      turboSnap: undefined,
+      build: publishedBuild,
+    } as any;
+    expect(shouldUploadMetadata(ctx)).toBe(true);
+  });
+
+  it('does not upload when --upload-metadata is explicitly disabled, even if TurboSnap is requested', () => {
+    const ctx = {
+      options: { uploadMetadata: false },
+      turboSnap: {},
+      build: publishedBuild,
+    } as any;
+    expect(shouldUploadMetadata(ctx)).toBe(false);
+  });
+
+  it('uploads by default when TurboSnap is requested and the flag is unset', () => {
+    const ctx = { options: {}, turboSnap: {}, build: publishedBuild } as any;
+    expect(shouldUploadMetadata(ctx)).toBe(true);
+  });
+
+  it('uploads by default when TurboSnap bailed and the flag is unset', () => {
+    const ctx = {
+      options: {},
+      turboSnap: { bailReason: { rebuild: true } },
+      build: publishedBuild,
+    } as any;
+    expect(shouldUploadMetadata(ctx)).toBe(true);
+  });
+
+  it('uploads by default when TurboSnap is unavailable and the flag is unset', () => {
+    const ctx = { options: {}, turboSnap: { unavailable: true }, build: publishedBuild } as any;
+    expect(shouldUploadMetadata(ctx)).toBe(true);
+  });
+
+  it('does not upload by default when TurboSnap is disabled and the flag is unset', () => {
+    const ctx = { options: {}, turboSnap: undefined, build: publishedBuild } as any;
+    expect(shouldUploadMetadata(ctx)).toBe(false);
+  });
+
+  it('does not upload for an unpublished build, even if --upload-metadata is enabled', () => {
+    // A build that never got published (e.g. `prepare` failed) doesn't have a storybookUrl, so
+    // there's no valid location to host the metadata files.
+    const ctx = { options: { uploadMetadata: true }, turboSnap: {}, build: { id: '1' } } as any;
+    expect(shouldUploadMetadata(ctx)).toBe(false);
+  });
+});
+
+describe('getGitInfo', () => {
+  it('should retreive git info', async () => {
+    const result = await getGitInfo(getContext([]));
+    expect(result).toMatchObject({
+      branch: 'branch',
+      commit: 'commit',
+      committedAt: 1234,
+      committerEmail: 'test@test.com',
+      committerName: 'tester',
+      slug: 'user/repo',
+      uncommittedHash: 'abc123',
+      userEmail: 'test@test.com',
+      userEmailHash: undefined,
+      cloneDepth: 'full',
+      cloneFilter: 'full',
+    });
+  });
+
+  it("runs git with the caller's gitTimeout", async () => {
+    await getGitInfo({ log: new TestLogger(), options: { gitTimeout: 50 } });
+    expect(getBranch).toHaveBeenCalledWith(
+      expect.objectContaining({ options: { gitTimeout: 50 } })
+    );
+  });
+
+  it('returns an empty uncommitted hash when it cannot be computed', async () => {
+    vi.mocked(git.getUncommittedHash).mockRejectedValueOnce(new Error('Unable to hash nested/'));
+    const result = await getGitInfo(getContext([]));
+    expect(result).toMatchObject({ branch: 'branch', commit: 'commit', uncommittedHash: '' });
+  });
+
+  it('should still return getInfo if no origin url', async () => {
+    getSlug.mockRejectedValue(new Error('no origin set'));
+    const result = await getGitInfo(getContext([]));
+    expect(result).toMatchObject({
+      branch: 'branch',
+      commit: 'commit',
+      committedAt: 1234,
+      committerEmail: 'test@test.com',
+      committerName: 'tester',
+      slug: '',
+      uncommittedHash: 'abc123',
+      userEmail: 'test@test.com',
+      userEmailHash: undefined,
+      cloneDepth: 'full',
+      cloneFilter: 'full',
+    });
+  });
+});
+
+describe('parsing package.json', () => {
+  it('should handle invalid `version` strings', async () => {
+    vi.spyOn(process, 'cwd').mockReturnValue(
+      path.resolve('./node-src/__mocks__/invalidPackageJson')
+    );
+
+    const result = await run({ flags: { dryRun: true } });
+    expect(result.code).toBeDefined();
+  });
+});
+
+describe('Node version warning', () => {
+  it('logs a warning when the current Node version is unsupported', async () => {
+    vi.spyOn(process, 'versions', 'get').mockReturnValue({
+      ...process.versions,
+      node: '18.0.0',
+    });
+    const log = new TestLogger();
+
+    await run({ flags: { dryRun: true }, options: { log } });
+
+    expect(log.warnings.some((w) => w.includes('Unsupported Node.js version'))).toBe(true);
+  });
+
+  it('does not log a warning when the current Node version is supported', async () => {
+    vi.spyOn(process, 'versions', 'get').mockReturnValue({
+      ...process.versions,
+      node: '24.0.0',
+    });
+    const log = new TestLogger();
+
+    await run({ flags: { dryRun: true }, options: { log } });
+
+    expect(log.warnings.some((w) => w.includes('Unsupported Node.js version'))).toBe(false);
+  });
+});

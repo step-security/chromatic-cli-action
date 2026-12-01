@@ -1,0 +1,35 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema-jsonc.json",
+  // Knip infers entry files from package.json, tsdown, vitest, Storybook, and the GitHub workflows,
+  // so this only lists what it can't infer. The published API needs no config: tsdown's entries
+  // (bin-src/register.js, node-src/index.ts for `chromatic/node`, action-src/register.js) and the
+  // isChromatic files in package.json `exports` are entry files, and knip never reports exports of
+  // entry files or anything they re-export.
+  // `knip --production` (also run in CI) analyzes only the `!` patterns: the code we ship, without
+  // tests, stories, frames, or the helpers only they use. An export used only by those fails it.
+  "project": [
+    "**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts}!",
+    "!**/__fixtures__/**!",
+    "!**/__mocks__/**!",
+    "!**/*.fake.ts!",
+    "!node-src/git/mocks/**!",
+    "!node-src/git/generateGitRepository.ts!",
+    "!node-src/lib/{testLogger,testUtilities}.ts!",
+  ],
+  "ignore": [
+    // The committed action bundle. action.yml runs dist/index.js, which knip can't see as an entry.
+    "dist/**",
+  ],
+  "ignoreDependencies": [
+    // Required at runtime by `any-observable/register/zen`, which node-src/index.ts imports.
+    "zen-observable",
+    // Resolved from the user's project at runtime, not from this package.
+    "@storybook/react-native",
+    // A test fixture that imports a package that must not exist.
+    "chromatic-fixture-missing-package",
+  ],
+  "ignoreBinaries": [
+    // A deliberately invalid command in a test, not a binary we run.
+    "some",
+  ],
+}
