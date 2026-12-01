@@ -2426,7 +2426,7 @@ __metadata:
     pluralize: "npm:^8.0.0"
     prettier: "npm:^3.2.5"
     read-package-up: "npm:^12.0.0"
-    semver: "npm:^7.3.5"
+    semver: "npm:^7.8.6"
     simple-plist: "npm:^1.4.0"
     snyk-nodejs-lockfile-parser: "npm:2.10.4"
     snyk-nodejs-plugin: "npm:2.2.1"
@@ -7375,7 +7375,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"semver@npm:^7.7.2":
+"semver@npm:^7.7.2, semver@npm:^7.8.6":
   version: 7.8.6
   resolution: "semver@npm:7.8.6"
   bin:
