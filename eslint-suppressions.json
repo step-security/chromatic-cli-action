@@ -4,11 +4,6 @@
       "count": 1
     }
   },
-  "node-src/git/generateGitRepository.ts": {
-    "@typescript-eslint/no-unnecessary-condition": {
-      "count": 1
-    }
-  },
   "node-src/git/getChangedFilesWithReplacement.ts": {
     "@typescript-eslint/no-unnecessary-condition": {
       "count": 2
@@ -46,7 +41,7 @@
   },
   "node-src/io/httpClient.ts": {
     "@typescript-eslint/no-unnecessary-condition": {
-      "count": 2
+      "count": 1
     }
   },
   "node-src/lib/getHasRouter.ts": {
@@ -120,16 +115,6 @@
     }
   },
   "node-src/renderer/engine/clack/wrap.ts": {
-    "@typescript-eslint/no-unnecessary-condition": {
-      "count": 1
-    }
-  },
-  "node-src/renderer/storybook/captureTask.ts": {
-    "@typescript-eslint/no-unnecessary-condition": {
-      "count": 1
-    }
-  },
-  "node-src/renderer/storybook/settle.ts": {
     "@typescript-eslint/no-unnecessary-condition": {
       "count": 1
     }

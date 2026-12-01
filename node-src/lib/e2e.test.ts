@@ -61,7 +61,7 @@ describe('getE2EBuildCommand', () => {
         patchModulePath(CYPRESS_BUILD_ARCHIVE_BINARY, '/path/to/cypress-bin'),
       ];
       onTestFinished(() => {
-        for (const cleanup of cleanups.reverse()) {
+        for (const cleanup of cleanups.toReversed()) {
           cleanup();
         }
       });

@@ -118,7 +118,7 @@ export const getPartialOptions = (ctx: InitialContext): Partial<Options> => {
   const [patchHeadReference, patchBaseReference] = (flags.patchBuild || '')
     .split('...')
     .filter(Boolean);
-  const [branchName, branchOwner] = (flags.branchName || '').split(':').reverse();
+  const [branchName, branchOwner] = (flags.branchName || '').split(':').toReversed();
   const [repositoryOwner, repositoryName, ...rest] = flags.repositorySlug?.split('/') || [];
 
   // We need to strip out undefined because they otherwise they override anyway
