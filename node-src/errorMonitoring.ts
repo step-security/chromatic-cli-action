@@ -89,7 +89,6 @@ Sentry.init({
   enabled:
     process.env.DISABLE_ERROR_MONITORING !== 'true' &&
     process.env.SENTRY_ENVIRONMENT !== 'development',
-  enableTracing: false,
   integrations: [],
   initialScope: {
     tags: {

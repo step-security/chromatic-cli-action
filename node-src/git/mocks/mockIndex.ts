@@ -30,7 +30,7 @@ interface MergeInfo {
 }
 
 function lastBuildOnBranch(builds: Build[], findingBranch: string) {
-  return [...builds].reverse().find((b) => b.branch === findingBranch);
+  return builds.toReversed().find((b) => b.branch === findingBranch);
 }
 
 const mocks = {

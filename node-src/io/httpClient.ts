@@ -16,11 +16,6 @@ export class HTTPClientError extends Error {
   constructor(fetchResponse: Response, message?: string, ...parameters: any[]) {
     super(...parameters);
 
-    // Maintains proper stack trace for where our error was thrown (only available on V8)
-    if (Error.captureStackTrace) {
-      Error.captureStackTrace(this, HTTPClientError);
-    }
-
     this.response = fetchResponse;
     this.message =
       message ||
