@@ -2417,7 +2417,7 @@ __metadata:
     mock-fs: "npm:^5.1.2"
     no-proxy: "npm:^1.0.3"
     node-ask: "npm:^1.0.1"
-    node-fetch: "npm:3.2.10"
+    node-fetch: "npm:3.3.2"
     os-browserify: "npm:^0.3.0"
     p-limit: "npm:7.3.3"
     path-browserify: "npm:^1.0.1"
@@ -6143,14 +6143,14 @@ __metadata:
   languageName: node
   linkType: hard
 
-"node-fetch@npm:3.2.10":
-  version: 3.2.10
-  resolution: "node-fetch@npm:3.2.10"
+"node-fetch@npm:3.3.2":
+  version: 3.3.2
+  resolution: "node-fetch@npm:3.3.2"
   dependencies:
     data-uri-to-buffer: "npm:^4.0.0"
     fetch-blob: "npm:^3.1.4"
     formdata-polyfill: "npm:^4.0.10"
-  checksum: 10c0/b9b754517df2dd55d16eaa6be681d277fe772ea0ac61e67ca4aef8f5154baf8581e2fd32c03cb8c5fdefa07dc24cafdb327b2033715edd9e4abc6883e20650c0
+  checksum: 10c0/f3d5e56190562221398c9f5750198b34cf6113aa304e34ee97c94fd300ec578b25b2c2906edba922050fce983338fde0d5d34fcb0fc3336ade5bd0e429ad7538
   languageName: node
   linkType: hard
 
