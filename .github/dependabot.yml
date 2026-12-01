@@ -1,0 +1,146 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: daily
+
+  - package-ecosystem: npm
+    directory: /node-src/__mocks__/dependencyChanges/berry-chalk
+    schedule:
+      interval: daily
+
+  - package-ecosystem: npm
+    directory: /node-src/__mocks__/dependencyChanges/berry
+    schedule:
+      interval: daily
+
+  - package-ecosystem: npm
+    directory: /node-src/__mocks__/dependencyChanges/plain
+    schedule:
+      interval: daily
+
+  - package-ecosystem: npm
+    directory: /node-src/__mocks__/dependencyChanges/pnpm-v5
+    schedule:
+      interval: daily
+
+  - package-ecosystem: npm
+    directory: /node-src/__mocks__/dependencyChanges/pnpm-workspace
+    schedule:
+      interval: daily
+
+  - package-ecosystem: npm
+    directory: /node-src/__mocks__/dependencyChanges/pnpm-workspace/packages/not-a-member
+    schedule:
+      interval: daily
+
+  - package-ecosystem: npm
+    directory: /node-src/__mocks__/dependencyChanges/pnpm-workspace/packages/shared
+    schedule:
+      interval: daily
+
+  - package-ecosystem: npm
+    directory: /node-src/__mocks__/dependencyChanges/pnpm-workspace/packages/ui
+    schedule:
+      interval: daily
+
+  - package-ecosystem: npm
+    directory: /node-src/__mocks__/dependencyChanges/react-async-10
+    schedule:
+      interval: daily
+
+  - package-ecosystem: npm
+    directory: /node-src/__mocks__/dependencyChanges/react-async-9
+    schedule:
+      interval: daily
+
+  - package-ecosystem: npm
+    directory: /node-src/__mocks__/dependencyParsing
+    schedule:
+      interval: daily
+
+  - package-ecosystem: npm
+    directory: /node-src/__mocks__/dependencyParsing/pnpm-multi-document
+    schedule:
+      interval: daily
+
+  - package-ecosystem: npm
+    directory: /node-src/__mocks__/invalidPackageJson
+    schedule:
+      interval: daily
+
+  - package-ecosystem: npm
+    directory: /node-src/__mocks__/storybookMainConfig/builder-js-esm
+    schedule:
+      interval: daily
+
+  - package-ecosystem: npm
+    directory: /node-src/__mocks__/storybookMainConfig/cjs
+    schedule:
+      interval: daily
+
+  - package-ecosystem: npm
+    directory: /node-src/__mocks__/storybookMainConfig/framework-absolute-path-cjs
+    schedule:
+      interval: daily
+
+  - package-ecosystem: npm
+    directory: /node-src/__mocks__/storybookMainConfig/framework-absolute-path-ts
+    schedule:
+      interval: daily
+
+  - package-ecosystem: npm
+    directory: /node-src/__mocks__/storybookMainConfig/js-cjs-alt-config-dir
+    schedule:
+      interval: daily
+
+  - package-ecosystem: npm
+    directory: /node-src/__mocks__/storybookMainConfig/js-cjs-base-dir
+    schedule:
+      interval: daily
+
+  - package-ecosystem: npm
+    directory: /node-src/__mocks__/storybookMainConfig/js-cjs-default-export
+    schedule:
+      interval: daily
+
+  - package-ecosystem: npm
+    directory: /node-src/__mocks__/storybookMainConfig/js-cjs-refs-function
+    schedule:
+      interval: daily
+
+  - package-ecosystem: npm
+    directory: /node-src/__mocks__/storybookMainConfig/js-cjs-refs
+    schedule:
+      interval: daily
+
+  - package-ecosystem: npm
+    directory: /node-src/__mocks__/storybookMainConfig/js-cjs
+    schedule:
+      interval: daily
+
+  - package-ecosystem: npm
+    directory: /node-src/__mocks__/storybookMainConfig/js-esm-unrequirable
+    schedule:
+      interval: daily
+
+  - package-ecosystem: npm
+    directory: /node-src/__mocks__/storybookMainConfig/js-esm
+    schedule:
+      interval: daily
+
+  - package-ecosystem: npm
+    directory: /node-src/__mocks__/storybookMainConfig/mjs-esm
+    schedule:
+      interval: daily
+
+  - package-ecosystem: npm
+    directory: /node-src/__mocks__/storybookMainConfig/ts-esm
+    schedule:
+      interval: daily
+
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: daily

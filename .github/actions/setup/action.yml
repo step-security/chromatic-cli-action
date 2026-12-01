@@ -4,7 +4,7 @@ description: Set up Node and Yarn, then install the repo's dependencies. Expects
 runs:
   using: composite
   steps:
-    - uses: actions/setup-node@v7
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
       with:
         node-version-file: .tool-versions
     - run: corepack enable
@@ -15,7 +15,7 @@ runs:
     # the key so that a change to it still triggers the --immutable lockfile check.
     - name: Restore node_modules
       id: node-modules
-      uses: actions/cache@v6
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           node_modules
