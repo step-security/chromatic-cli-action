@@ -1,0 +1,6 @@
+[[PackageOverrides]]
+name = "tar"
+ecosystem = "npm"
+ignore = true
+effectiveUntil = 2027-03-08T00:00:00Z
+reason = "Build-time only (via yarn's implicit node-gyp), never executed or shipped; fixed only in tar 8, which no node-gyp release supports"
