@@ -2431,7 +2431,7 @@ __metadata:
     storybook: "npm:^10.6.9"
     string-argv: "npm:^0.4.0"
     strip-ansi: "npm:^7.1.0"
-    tmp-promise: "npm:3.0.2"
+    tmp-promise: "npm:3.0.3"
     ts-dedent: "npm:^1.0.0"
     tsdown: "npm:^0.23.7"
     typescript: "npm:^5.2.2"
@@ -7926,12 +7926,12 @@ __metadata:
   languageName: node
   linkType: hard
 
-"tmp-promise@npm:3.0.2":
-  version: 3.0.2
-  resolution: "tmp-promise@npm:3.0.2"
+"tmp-promise@npm:3.0.3":
+  version: 3.0.3
+  resolution: "tmp-promise@npm:3.0.3"
   dependencies:
     tmp: "npm:^0.2.0"
-  checksum: 10c0/dfb8e3d8e74158c312f0f7b71b90bd6a78e8a0152a7426907b4d3c97b51474d3757f6b1699c7a18e3c41e41f85ee607673e1701244a99622c5340b79d4643580
+  checksum: 10c0/23b47dcb2e82b14bbd8f61ed7a9d9353cdb6a6f09d7716616cfd27d0087040cd40152965a518e598d7aabe1489b9569bf1eebde0c5fadeaf3ec8098adcebea4e
   languageName: node
   linkType: hard
 
