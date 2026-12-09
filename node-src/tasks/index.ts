@@ -2,9 +2,6 @@ import Listr from 'listr';
 
 import { Context } from '../types';
 import report from './report';
-import uploadShare from './uploadShare';
-
-export const runShare = [uploadShare];
 
 /**
  * Prepare the list of tasks to run for a new build.

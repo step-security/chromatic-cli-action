@@ -17,6 +17,7 @@ import {
   getUncommittedHash,
   getUserEmail,
 } from './git/git';
+import { HTTPClientError } from './io/httpClient';
 import checkForUpdates from './lib/checkForUpdates';
 import checkNodeVersion from './lib/checkNodeVersion';
 import checkPackageJson from './lib/checkPackageJson';
@@ -65,7 +66,7 @@ import skipNoProjectToken from './ui/messages/warnings/skipNoProjectToken';
 // Make keys of `T` outside of `R` optional.
 type AtLeast<T, R extends keyof T> = Partial<T> & Pick<T, R>;
 
-export type { Configuration, Context, Flags, Options, TaskName } from './types';
+export type { Context, Flags, Options } from './types';
 
 export type InitialContext = Omit<
   AtLeast<
@@ -146,6 +147,9 @@ export async function run({
  * @param initialContext The context set when executing the CLI.
  *
  * @returns A promise that resolves when all steps are completed.
+ *
+ * @internal Exported only for its unit tests, which run a whole build against mocked tasks. `run` is the
+ *   entry point.
  */
 // TODO: refactor this function
 // eslint-disable-next-line complexity, max-statements
@@ -247,6 +251,8 @@ function shouldWriteDiagnosticsFile(ctx: Context): boolean {
  * @param ctx The context set when executing the CLI.
  *
  * @returns True if metadata files should be uploaded.
+ *
+ * @internal Exported only for its unit tests, which check each combination of options on its own.
  */
 export function shouldUploadMetadata(ctx: Context): boolean {
   // Don't upload if we don't have a valid URL to S3
@@ -340,7 +346,19 @@ async function runBuild(ctx: Context) {
       ctx.log.debug('Tasks completed');
     } catch (err) {
       Sentry.captureException(err);
-      if (err.code === 'ECONNREFUSED' || err.name === 'StatusCodeError') {
+      // For HTTP status errors, keep a nonzero exit code a step already set and let the abort handler run
+      if (
+        err instanceof HTTPClientError &&
+        !ctx.exitCode &&
+        !ctx.options.experimental_abortSignal?.aborted
+      ) {
+        setExitCode(ctx, exitCodes.FETCH_ERROR);
+        throw rewriteErrorMessage(
+          err,
+          fetchError(ctx, { response: err.response, statusCode: err.response.status })
+        );
+      }
+      if (err.code === 'ECONNREFUSED') {
         setExitCode(ctx, exitCodes.FETCH_ERROR);
         throw rewriteErrorMessage(err, fetchError(ctx, err));
       }
@@ -394,6 +412,10 @@ async function runBuild(ctx: Context) {
       }
     }
   } catch (error) {
+    // Set the fallback before formatting, so the debug block shows the code the process exits with
+    if (!ctx.exitCode) {
+      setExitCode(ctx, exitCodes.UNKNOWN_ERROR);
+    }
     const formattedError = fatalError(ctx, error);
 
     ctx.options.experimental_onTaskError?.(ctx, {
@@ -405,14 +427,10 @@ async function runBuild(ctx: Context) {
       ctx.log.info('');
       ctx.log.error(formattedError);
     }
-
-    if (!ctx.exitCode) {
-      setExitCode(ctx, exitCodes.UNKNOWN_ERROR);
-    }
   }
 }
 
-export interface GitInfo {
+interface GitInfo {
   slug: string;
   branch: string;
   commit: string;
@@ -437,6 +455,9 @@ export interface GitInfo {
  * set, applies to every git command.
  *
  * @returns Any git information we were able to gather.
+ *
+ * @internal Exported only for its unit tests, which feed it git failures that a real repository
+ *   rarely produces.
  */
 export async function getGitInfo(
   deps: Pick<Context, 'log'> & { options?: { gitTimeout?: number } }
@@ -477,8 +498,3 @@ export async function getGitInfo(
     cloneFilter,
   };
 }
-
-export { getConfiguration } from './lib/getConfiguration';
-export { createLogger } from './lib/log';
-export { type Logger } from './lib/log';
-export { share, type ShareOptions, type ShareOutput } from './share';

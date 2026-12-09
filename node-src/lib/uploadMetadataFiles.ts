@@ -1,9 +1,10 @@
 import * as Sentry from '@sentry/node';
-import { stat, writeFileSync } from 'fs';
+import { copyFileSync, stat, writeFileSync } from 'fs';
 import path from 'path';
-import { withFile } from 'tmp-promise';
+import { dir, DirectoryResult, withFile } from 'tmp-promise';
 
 import { trimStatsFile } from '../../bin-src/trimStatsFile';
+import { HTTPClientError } from '../io/httpClient';
 import { Context, FileDesc } from '../types';
 import metadataHtml from '../ui/html/metadata.html';
 import uploadingMetadata from '../ui/messages/info/uploadingMetadata';
@@ -15,8 +16,24 @@ import {
 import { getManifestPath } from './turbosnap/v2/manifest';
 import { uploadMetadata } from './upload';
 
+const MANIFEST_TARGET_PATH = '.chromatic/turbosnap-manifest.json';
+
 const fileSize = (path: string): Promise<number> =>
   new Promise((resolve) => stat(path, (err, stats) => resolve(err ? 0 : stats.size)));
+
+/**
+ * Names how an upload failed without the file path or URL, so repeats group together.
+ *
+ * @param error The error `uploadFiles` rejected with, which holds the fetch error as its cause.
+ *
+ * @returns The HTTP status, the error code (such as `ECONNRESET`), or the error's name.
+ */
+function uploadErrorKind(error: unknown): string {
+  const cause = error instanceof Error && error.cause !== undefined ? error.cause : error;
+  if (cause instanceof HTTPClientError) return `HTTP ${cause.response.status}`;
+  const { code, name } = (cause ?? {}) as { code?: unknown; name?: unknown };
+  return [code, name].find((value) => typeof value === 'string') ?? 'unknown';
+}
 
 /**
  * Upload metadata files to Chromatic for debugging issues with Chromatic support.
@@ -31,10 +48,13 @@ export async function uploadMetadataFiles(ctx: Context) {
     return;
   }
 
+  let snapshotDirectory: DirectoryResult | undefined;
   try {
+    snapshotDirectory = await dir({ unsafeCleanup: true });
+    const snapshotPath = snapshotDirectory.path;
     return await withPausedLog(ctx, async () => {
       const metadataFiles = [
-        ctx.options.logFile,
+        ctx.options.logFile && snapshotLogFile(ctx, ctx.options.logFile, snapshotPath),
         ctx.options.diagnosticsFile,
         ctx.options.storybookLogFile,
         ctx.sourceDir && getManifestPath(ctx.sourceDir),
@@ -79,7 +99,16 @@ export async function uploadMetadataFiles(ctx: Context) {
         const directoryUrl = `${ctx.build.storybookUrl}.chromatic/`;
         ctx.log.info(uploadingMetadata(directoryUrl, files));
 
-        await uploadMetadata(ctx, files);
+        const failures = await uploadMetadata(ctx, files);
+        for (const { target, error } of failures) {
+          ctx.log.debug(`Failed to upload metadata file ${target.targetPath}`, error);
+          Sentry.captureException(error, {
+            // The index will read the manifest from S3, so keep its failures in one issue per kind.
+            ...(target.targetPath === MANIFEST_TARGET_PATH && {
+              fingerprint: ['turbosnap-manifest-upload', uploadErrorKind(error)],
+            }),
+          });
+        }
       });
     });
   } catch (err) {
@@ -87,13 +116,42 @@ export async function uploadMetadataFiles(ctx: Context) {
     // shouldn't impact the build pipeline.
     ctx.log.debug('Failed to upload metadata files to Chromatic', err);
     Sentry.captureException(err);
+  } finally {
+    await snapshotDirectory
+      ?.cleanup()
+      .catch((err) => ctx.log.debug('Failed to remove the metadata log copy', err));
+  }
+}
+
+/**
+ * Copies the log file so the upload reads exactly the bytes that were sized. Pausing the log holds
+ * back new lines, but a write already handed to the file system can still land after the size is
+ * read, and S3 rejects a file larger than the size it was promised.
+ *
+ * @param ctx The context set when executing the CLI.
+ * @param logFile The log file to copy.
+ * @param directory The directory to copy it into, under the same name.
+ *
+ * @returns The copy's path, or undefined when the log can't be copied.
+ */
+function snapshotLogFile(ctx: Context, logFile: string, directory: string) {
+  const snapshot = path.join(directory, path.basename(logFile));
+  try {
+    copyFileSync(logFile, snapshot);
+    return snapshot;
+  } catch (err) {
+    ctx.log.debug(`Failed to copy ${logFile} for the metadata upload`, err);
+    // A missing log has nothing to upload. Any other failure leaves the log out of `.chromatic/`,
+    // so report it rather than let the log disappear without a trace.
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') Sentry.captureException(err);
+    return undefined;
   }
 }
 
 /**
  * Pauses the log file stream during a callback execution, ensuring it's always resumed.
- * This prevents writes to the log file during operations that require a stable file size,
- * such as uploading to S3 with file size limits.
+ * This holds back new log lines while the metadata files are sized and uploaded. It can't stop a
+ * write already in progress, so the log itself is uploaded from a copy (see `snapshotLogFile`).
  *
  * @param ctx The context set when executing the CLI.
  * @param callback The async function to execute while the log is paused.

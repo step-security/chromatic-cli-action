@@ -4,6 +4,7 @@ import { FilePath } from './graph';
 import {
   canonicalImporters,
   LAZY_CONTEXT_MARKER,
+  moduleKeys,
   normalizeStatsPath,
   rootFilePath,
   StatsRoots,
@@ -62,16 +63,20 @@ const EXTERNAL_MODULE = /^external "/;
  * @param context The context required for story detection. See `StoryDetectionContext`.
  * @param stats The stats file to parse.
  *
- * @returns The canonical paths of the story files, and whether a stories entry we recognize imports
- * any module, on disk or not, directly or through a require-context. The caller uses it to tell stats whose story imports don't resolve to
- * files from stats with no entry we recognize.
+ * @returns The canonical paths of the story files, and whether the stats hold a stories entry we
+ * recognize, even one that imports nothing, or a module that a recognized story importer imports.
+ * The caller uses it to tell stats whose story imports don't resolve to files, or a Storybook with no
+ * stories, from stats with no entry we recognize.
  */
 export function detectStoryFiles(
   context: StoryDetectionContext,
   stats: Stats
 ): { storyFiles: Set<FilePath>; foundStoriesEntry: boolean } {
   const modules = processModules(context, stats);
-  const { storyImporters, contextsExcludingNodeModules } = collectStoryImporters(context, modules);
+  const { storiesEntries, storyImporters, contextsExcludingNodeModules } = collectStoryImporters(
+    context,
+    modules
+  );
 
   const storyFiles = new Set<FilePath>();
   let foundStoriesEntry = false;
@@ -79,7 +84,10 @@ export function detectStoryFiles(
     const matchedStoryImporters = module.importers.filter((importer) =>
       storyImporters.has(importer)
     );
-    foundStoriesEntry ||= matchedStoryImporters.length > 0;
+    // A Storybook with no stories still has its stories entry: on Vite it then imports nothing, and
+    // only its own module shows it is there. Only a catalogued stories entry counts that way, not
+    // every module the collector takes for an importer.
+    foundStoriesEntry ||= matchedStoryImporters.length > 0 || storiesEntries.has(module.filePath);
 
     // Story files must live on disk
     if (!module.onDisk) {
@@ -112,9 +120,9 @@ interface ProcessedModule {
 }
 
 /**
- * Walks the stats modules once and turns each into a `ProcessedModule`, so the heavy per-module
- * work (the canonical path and the canonical importer names) runs one time and both steps read the
- * same shape.
+ * Turns each stats module into a `ProcessedModule`, so the heavy per-module work (the canonical
+ * path and the canonical importer names) runs one time and both steps read the same shape. It
+ * indexes the module keys first (see `moduleKeys`), then walks the modules once.
  *
  * A module is kept when it is not an external and has a non-null canonical file path. On-disk and
  * off-disk modules are both kept.
@@ -126,6 +134,7 @@ interface ProcessedModule {
  */
 function processModules(context: StoryDetectionContext, stats: Stats): ProcessedModule[] {
   const { onDiskFiles } = context;
+  const keyOf = moduleKeys(stats, context);
   const processed: ProcessedModule[] = [];
 
   for (const module of stats.modules) {
@@ -139,7 +148,7 @@ function processModules(context: StoryDetectionContext, stats: Stats): Processed
       continue;
     }
 
-    const importers = canonicalImporters(module, context);
+    const importers = canonicalImporters(module, keyOf);
 
     processed.push({
       rawName: module.name,
@@ -193,12 +202,14 @@ function isStoryFile(
  * @param context The context required for story detection. See `StoryDetectionContext`.
  * @param modules The processed modules to scan (see `processModules`).
  *
- * @returns The set of canonical importer keys that indicate a story file.
+ * @returns The canonical keys of the stories entries we recognize, and the set of canonical importer
+ * keys that indicate a story file.
  */
 function collectStoryImporters(
   context: StoryDetectionContext,
   modules: ProcessedModule[]
 ): {
+  storiesEntries: Set<string>;
   storyImporters: Set<string>;
   contextsExcludingNodeModules: Set<string>;
 } {
@@ -213,7 +224,8 @@ function collectStoryImporters(
   const entryFiles = new Set(
     [...STORIES_ENTRY_FILES, ...CONFIG_ENTRY_FILES].map((name) => canonical(name))
   );
-  const storyImporters = new Set([...STORIES_ENTRY_FILES].map((name) => canonical(name)));
+  const storiesEntries = new Set([...STORIES_ENTRY_FILES].map((name) => canonical(name)));
+  const storyImporters = new Set(storiesEntries);
   const contextsExcludingNodeModules = new Set<string>();
 
   for (const module of modules) {
@@ -231,7 +243,7 @@ function collectStoryImporters(
     }
   }
 
-  return { storyImporters, contextsExcludingNodeModules };
+  return { storiesEntries, storyImporters, contextsExcludingNodeModules };
 }
 
 /**

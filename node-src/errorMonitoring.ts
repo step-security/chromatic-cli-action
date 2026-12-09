@@ -2,6 +2,81 @@ import * as Sentry from '@sentry/node';
 import { ExecaError, parseCommandString } from 'execa';
 import stripAnsi from 'strip-ansi';
 
+import { getRedactedSecrets } from './lib/log';
+import { TaskFailure } from './lib/setExitCode';
+import { scrubSecrets } from './lib/utilities';
+
+/**
+ * Credentials with a known prefix from GitHub, npm, or Chromatic. Users put them where the CLI can't
+ * know they are secret, such as a build command or an environment variable that ends up in an error
+ * message, so Sentry gets them redacted by their shape. This is a heuristic: the minimum length
+ * (12 characters after the prefix, 20 for `github_pat_`) keeps names such as `npm_config_registry`
+ * intact, but a long name such as `npm_configurationfile` is redacted too. There is no word
+ * boundary before the prefix, so a token that ANSI codes run into, as in `\x1b[1mghp_…`, is still
+ * found.
+ */
+const TOKEN_PATTERN = /(?:gh[opsur]|npm|chpt?)_[A-Za-z0-9]{12,}|github_pat_\w{20,}/g;
+
+const stackFrames = (event: Pick<Sentry.ErrorEvent, 'exception'>) =>
+  (event.exception?.values ?? []).flatMap((exception) => exception.stacktrace?.frames ?? []);
+
+/**
+ * Redact token-shaped strings everywhere in an event except stack frame `filename` and `abs_path`,
+ * the fingerprint, `release`, and `dist`, so a file or name that only looks like a token doesn't
+ * split grouping or break source-map lookup. Sentry's own `**` scrubbing selector leaves these
+ * fields alone too, along with many others this still covers, such as exception values and tags
+ * (see "Wildcards" in https://docs.sentry.io/security-legal-pii/scrubbing/advanced-datascrubbing/).
+ * The CLI only reports stack traces under `exception`, so frames elsewhere are not exempt.
+ *
+ * @param event The event to redact, without `sdkProcessingMetadata`.
+ *
+ * @returns A copy of the event with token-shaped strings replaced.
+ */
+function redactTokens<T extends Omit<Sentry.ErrorEvent, 'sdkProcessingMetadata'>>(event: T): T {
+  const { fingerprint, release, dist, ...rest } = event;
+  const redacted = scrubSecrets(rest, [TOKEN_PATTERN]);
+  // scrubSecrets keeps the event's shape, so the frames line up one to one.
+  const originals = stackFrames(event);
+  for (const [index, frame] of stackFrames(redacted).entries()) {
+    Object.assign(frame, {
+      filename: originals[index].filename,
+      abs_path: originals[index].abs_path,
+    });
+  }
+  return { ...redacted, fingerprint, release, dist } as T;
+}
+
+/**
+ * Whether a child process looks stopped from outside the CLI, such as by a cancelled CI job, a job
+ * timeout, or Ctrl+C: it died of SIGTERM or SIGINT, or exited 143 or 130, as a shell reports those.
+ * When the CLI gets one of these signals and has no handler of its own for it, execa's exit
+ * cleanup passes SIGTERM on to every child it runs. The CLI usually dies of the signal before it
+ * can report anything, but as PID 1 in a container the kernel ignores the signal for it, so it
+ * keeps running and reports each child's failure. A command that exits 143 or 130 by choice
+ * matches too.
+ *
+ * @param error The captured exception, or an error in its `cause` chain, which for a failed
+ * command is execa's error.
+ *
+ * @returns true when the error matches the cancellation filter.
+ */
+function stoppedFromOutside(error: unknown): boolean {
+  if (error instanceof Error && !(error instanceof ExecaError)) {
+    return stoppedFromOutside(error.cause);
+  }
+  if (!(error instanceof ExecaError)) return false;
+  // execa sends SIGTERM itself on a `timeout`, a `cancelSignal`, or output that outgrew the
+  // buffer. Our own `.kill()` sends SIGKILL (see `runCommand`).
+  if (error.timedOut || error.isCanceled || error.isMaxBuffer) return false;
+  // A shell reports a child killed by signal N as exit code 128 + N.
+  return (
+    error.signal === 'SIGTERM' ||
+    error.signal === 'SIGINT' ||
+    error.exitCode === 143 ||
+    error.exitCode === 130
+  );
+}
+
 /**
  * Groups a failed git command by its subcommand and how it failed, rather than by its message.
  * The message holds the full command line and exit code or signal, so Sentry would otherwise open a
@@ -21,10 +96,10 @@ function gitCommandFingerprint(error: unknown): string[] | undefined {
   const gitCommand = `git ${args.find((argument) => !argument.startsWith('-')) ?? args[0]}`;
 
   // execa kills git when its output outgrows the buffer. That repeats on every run, so keep it
-  // apart from the kills that come from outside, such as a cancelled CI job.
+  // apart from other kills, such as the operating system's when memory runs out.
   if (error.isMaxBuffer) return ['git-command-max-buffer', gitCommand];
   // A shell reports a child killed by signal N as exit code 128 + N. Git itself exits with 128
-  // (fatal) or 129 (usage), so only higher codes mean a signal, such as 143 for SIGTERM.
+  // (fatal) or 129 (usage), so only higher codes mean a signal, such as 137 for SIGKILL.
   if (error.signal || (error.exitCode !== undefined && error.exitCode > 129)) {
     return ['git-command-killed', gitCommand];
   }
@@ -33,14 +108,26 @@ function gitCommandFingerprint(error: unknown): string[] | undefined {
 }
 
 /**
- * Remove ANSI escape codes from Sentry ErrorEvents, and group failed git commands by subcommand.
+ * Drop failures the user has to fix and commands stopped from outside, such as by a cancelled CI
+ * job, remove ANSI escape codes from Sentry ErrorEvents, group failed git commands by subcommand,
+ * and redact the logger's secrets.
  *
  * @param event An event containing a captured exception.
  * @param hint The event hint, which holds the original exception.
  *
- * @returns The modified event.
+ * @returns The modified event, or `null` when it should not be sent.
  */
 function filterErrorEvent(event: Sentry.ErrorEvent, hint: Sentry.EventHint) {
+  // A user error, such as a failing Storybook build or a dirty workspace, is the user's to fix and
+  // already explained in the output, so reporting it only buries our own bugs. So does a command
+  // a cancelled CI job or Ctrl+C stopped.
+  if (
+    (hint.originalException instanceof TaskFailure && hint.originalException.userError) ||
+    stoppedFromOutside(hint.originalException)
+  ) {
+    // eslint-disable-next-line unicorn/no-null
+    return null;
+  }
   // A fingerprint set where the error was captured is more specific, so keep it.
   event.fingerprint ??= gitCommandFingerprint(hint.originalException);
   // Remove ANSI escape codes from error messages
@@ -55,11 +142,19 @@ function filterErrorEvent(event: Sentry.ErrorEvent, hint: Sentry.EventHint) {
       }
     }
   }
-  return event;
+  // The CLI prints tokens, such as in "Invalid --project-token", and every printed line becomes a
+  // breadcrumb on later events. Users sometimes pass other credentials as tokens, so redact them,
+  // and anything shaped like a token, in every string value of the event. Leave out
+  // `sdkProcessingMetadata`: it holds Sentry's own scope objects, which have circular references,
+  // and the SDK sends only its sampling context.
+  const { sdkProcessingMetadata, ...sent } = event;
+  return Object.assign(event, redactTokens(scrubSecrets(sent, getRedactedSecrets())));
 }
 
 /**
- * Remove ANSI escape codes from console breadcrumbs, and skip breadcrumbs for empty lines.
+ * Remove ANSI escape codes from console breadcrumbs, skip breadcrumbs for empty lines, and redact
+ * token-shaped strings from messages. Breadcrumb data is redacted in `filterErrorEvent` instead:
+ * here it holds the raw values an integration recorded, which can have circular references.
  *
  * @param breadcrumb A breadcrumb captured by Sentry.
  *
@@ -77,18 +172,48 @@ function filterBreadcrumb(breadcrumb: Sentry.Breadcrumb) {
       breadcrumb.message = stripAnsi(breadcrumb.message);
     }
   }
+  if (breadcrumb.message) {
+    breadcrumb.message = breadcrumb.message.replaceAll(TOKEN_PATTERN, '<redacted>');
+  }
   return breadcrumb;
 }
+
+/**
+ * Whether the CLI talks to production Chromatic: the default index, or a `chromatic.com` host.
+ * Staging, dev, PR apps, and local indexes are Chromatic's own test runs.
+ *
+ * @param indexUrl The `CHROMATIC_INDEX_URL` the run uses, if any.
+ *
+ * @returns true for production Chromatic.
+ */
+function isProductionIndex(indexUrl: string | undefined) {
+  // Only an unset variable gets the default index; an empty one is an invalid URL.
+  if (indexUrl === undefined) return true;
+  try {
+    const { hostname } = new URL(indexUrl);
+    return hostname === 'chromatic.com' || hostname.endsWith('.chromatic.com');
+  } catch {
+    // A malformed URL can't reach any index, so its failures are not worth reporting.
+    return false;
+  }
+}
+
+// By default, only release builds (built with `SENTRY_ENVIRONMENT=production`, see tsdown.config.ts)
+// that talk to production Chromatic report. Other runs, such as CI builds of this repo or runs
+// against staging, can opt in with DISABLE_ERROR_MONITORING=false and report as `development`.
+const isCustomerRun =
+  process.env.SENTRY_ENVIRONMENT === 'production' &&
+  isProductionIndex(process.env.CHROMATIC_INDEX_URL);
 
 Sentry.init({
   dsn: 'https://4fa173db2ef3fb073b8ea153a5466d28@o4504181686599680.ingest.us.sentry.io/4507930289373184',
   release: process.env.SENTRY_RELEASE || process.env.npm_package_version,
   dist: process.env.SENTRY_DIST,
   sampleRate: 1,
-  environment: process.env.SENTRY_ENVIRONMENT,
+  environment: isCustomerRun ? 'production' : 'development',
   enabled:
-    process.env.DISABLE_ERROR_MONITORING !== 'true' &&
-    process.env.SENTRY_ENVIRONMENT !== 'development',
+    process.env.DISABLE_ERROR_MONITORING === 'false' ||
+    (process.env.DISABLE_ERROR_MONITORING !== 'true' && isCustomerRun),
   integrations: [],
   initialScope: {
     tags: {
