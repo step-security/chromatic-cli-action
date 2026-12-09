@@ -12,13 +12,23 @@ const packageName = (id: string) =>
   id.startsWith('@') ? id.split('/').slice(0, 2).join('/') : id.split('/')[0];
 const alwaysBundle = (id: string) => bundledDependencies.has(packageName(id));
 
+// Keep class names through minification. Dependencies such as execa and node-fetch name their
+// errors after their class (`error.name`), and Sentry titles issues by it, so mangled class names
+// made unreadable titles that changed whenever the bundle layout did. Function names are still
+// mangled: keeping them too would grow the bundle by about 9%, this by under 1%. `compress` needs
+// it as well as `mangle`, or the compressor turns some named classes into anonymous ones.
+const keepClassNames = { function: false, class: true };
+
 export default defineConfig((options) => [
   {
     entry: {
       node: 'node-src/index.ts',
     },
     splitting: true,
-    minify: !options.watch,
+    minify: !options.watch && {
+      compress: { keepNames: keepClassNames },
+      mangle: { keepNames: keepClassNames },
+    },
     format: ['cjs'],
     treeshake: true,
     sourcemap: true,
@@ -28,7 +38,7 @@ export default defineConfig((options) => [
     target: 'node20', // Lowest supported Node version
     deps: { alwaysBundle },
     env: {
-      SENTRY_ENVIRONMENT: process.env.CI ? 'production' : 'development',
+      SENTRY_ENVIRONMENT: process.env.SENTRY_RELEASE ? 'production' : 'development',
       SENTRY_RELEASE: process.env.SENTRY_RELEASE || 'development',
       SENTRY_DIST: 'cli',
     },
@@ -40,7 +50,10 @@ export default defineConfig((options) => [
     entry: ['action-src/register.js'],
     outDir: 'action',
     splitting: false,
-    minify: !options.watch,
+    minify: !options.watch && {
+      compress: { keepNames: keepClassNames },
+      mangle: { keepNames: keepClassNames },
+    },
     format: ['cjs'],
     treeshake: true,
     sourcemap: true,
@@ -50,7 +63,7 @@ export default defineConfig((options) => [
     target: 'node20', // Lowest supported Node version
     deps: { alwaysBundle },
     env: {
-      SENTRY_ENVIRONMENT: process.env.CI ? 'production' : 'development',
+      SENTRY_ENVIRONMENT: process.env.SENTRY_RELEASE ? 'production' : 'development',
       SENTRY_RELEASE: process.env.SENTRY_RELEASE || 'development',
       SENTRY_DIST: 'action',
     },

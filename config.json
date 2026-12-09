@@ -5,8 +5,8 @@
   "action_type": "node",
   "upstream": {
     "repository": "chromaui/chromatic-cli",
-    "synced_tag": "v18.15.3",
-    "synced_commit": "2f7d35ab1f97b62b1d3005b786ba5fafa389d0c2",
+    "synced_tag": "v18.18.0",
+    "synced_commit": "019555a2796072add534cfc20b734dfc132e1f13",
     "archived": false
   },
   "build": {

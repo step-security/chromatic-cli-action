@@ -5,7 +5,10 @@ import chalk from 'chalk';
 import { execa, ExecaError } from 'execa';
 import { tmpdir } from 'os';
 import path from 'path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
+
+import * as log from './lib/log';
+import { exitCodes, TaskFailure } from './lib/setExitCode';
 
 // The filters are tested through the options the module passes to `Sentry.init`.
 const { beforeBreadcrumb, beforeSend } = Sentry.getClient()?.getOptions() ?? {};
@@ -36,15 +39,88 @@ describe('filterErrorEvent', () => {
     expect(actual.exception?.values?.[1].value).toBe('error');
   });
 
-  it('groups a git command killed by a signal with one whose shell exited 143', async () => {
-    // Waits on stdin until killed, like a long listing interrupted by a CI job being cancelled.
+  it('drops task failures the user has to fix and keeps the rest', () => {
+    const event = { exception: { values: [{ value: 'Command failed' }] } } as Sentry.ErrorEvent;
+    const exitCode = exitCodes.NPM_BUILD_STORYBOOK_FAILED;
+
+    expect(
+      filterErrorEvent(event, {
+        originalException: new TaskFailure('Command failed', { exitCode, userError: true }),
+      })
+    ).toBeNull();
+    expect(
+      filterErrorEvent(event, {
+        originalException: new TaskFailure('Command failed', { exitCode }),
+      })
+    ).toBe(event);
+  });
+
+  it('drops commands stopped by SIGTERM or SIGINT from outside, but not by execa itself', async () => {
+    const event = { exception: { values: [{ value: 'Command was killed' }] } } as Sentry.ErrorEvent;
+    const stop = async (signal: NodeJS.Signals) => {
+      // Waits on stdin until killed, like a long listing interrupted by a CI job being cancelled.
+      const subprocess = execa('git', ['hash-object', '--stdin']);
+      subprocess.kill(signal);
+      return subprocess.catch((error) => error);
+    };
+    const terminated = await stop('SIGTERM');
+    const interrupted = await stop('SIGINT');
+    expect([terminated.signal, interrupted.signal]).toEqual(['SIGTERM', 'SIGINT']);
+
+    for (const originalException of [
+      terminated,
+      interrupted,
+      execaError({ command: 'git ls-files', exitCode: 143 }),
+      execaError({ command: 'yarn build-storybook', exitCode: 130 }),
+      // Such as TurboSnap's GitCommandError around a failed `git diff`, wrapped once more.
+      new Error('TurboSnap failed', {
+        cause: new Error('Git command failed: git diff', { cause: terminated }),
+      }),
+    ]) {
+      expect(filterErrorEvent(event, { originalException })).toBeNull();
+    }
+
+    // execa sends SIGTERM for its own timeout and cancel signal too.
+    const timedOut = await execa('git', ['hash-object', '--stdin'], { timeout: 1 }).catch(
+      (error) => error
+    );
+    const controller = new AbortController();
+    const canceling = execa('git', ['hash-object', '--stdin'], {
+      cancelSignal: controller.signal,
+    });
+    controller.abort();
+    const canceled = await canceling.catch((error) => error);
+    // Keeps writing until execa kills it for outgrowing the buffer.
+    const overflowed = await execa(
+      process.execPath,
+      ['--eval', 'setInterval(() => process.stdout.write("output"), 1)'],
+      { maxBuffer: 5 }
+    ).catch((error) => error);
+    expect([timedOut.signal, canceled.signal, overflowed.signal]).toEqual([
+      'SIGTERM',
+      'SIGTERM',
+      'SIGTERM',
+    ]);
+
+    for (const originalException of [
+      timedOut,
+      canceled,
+      overflowed,
+      await stop('SIGKILL'),
+      execaError({ command: 'git ls-files', exitCode: 137 }),
+    ]) {
+      expect(filterErrorEvent(event, { originalException })).toBe(event);
+    }
+  });
+
+  it('groups a git command killed by a signal with one whose shell exited 137', async () => {
     const subprocess = execa('git', ['hash-object', '--stdin']);
-    subprocess.kill('SIGTERM');
+    subprocess.kill('SIGKILL');
     const killed = await subprocess.catch((error) => error);
 
-    expect(killed.signal).toBe('SIGTERM');
+    expect(killed.signal).toBe('SIGKILL');
     expect(fingerprintOf(killed)).toEqual(
-      fingerprintOf(execaError({ command: 'git hash-object -w --stdin', exitCode: 143 }))
+      fingerprintOf(execaError({ command: 'git hash-object -w --stdin', exitCode: 137 }))
     );
     expect(fingerprintOf(killed)).not.toEqual(
       fingerprintOf(execaError({ command: 'git hash-object --stdin', exitCode: 128 }))
@@ -52,8 +128,8 @@ describe('filterErrorEvent', () => {
   });
 
   it('counts only exit codes above 129 as a signal, since git exits 128 or 129 itself', () => {
-    const killed = fingerprintOf(execaError({ command: 'git log', signal: 'SIGTERM' }));
-    expect(fingerprintOf(execaError({ command: 'git log', exitCode: 130 }))).toEqual(killed);
+    const killed = fingerprintOf(execaError({ command: 'git log', signal: 'SIGKILL' }));
+    expect(fingerprintOf(execaError({ command: 'git log', exitCode: 131 }))).toEqual(killed);
     expect(fingerprintOf(execaError({ command: 'git log', exitCode: 129 }))).not.toEqual(killed);
   });
 
@@ -61,13 +137,15 @@ describe('filterErrorEvent', () => {
     const overflowed = await execa('git', ['--version'], { maxBuffer: 5 }).catch((error) => error);
 
     expect(overflowed.isMaxBuffer).toBe(true);
-    // Whether git had already exited when execa stopped reading it, only the overflow counts.
-    const { command, exitCode, signal } = overflowed;
+    // Whether git had already exited when execa stopped reading it, or execa's SIGTERM killed it,
+    // the overflow is still reported, and only the overflow counts.
+    const { command } = overflowed;
+    expect(fingerprintOf(overflowed)).toEqual(['git-command-max-buffer', 'git --version']);
     expect(fingerprintOf(overflowed)).not.toEqual(
-      fingerprintOf(execaError({ command, exitCode, signal }))
+      fingerprintOf(execaError({ command, exitCode: 0 }))
     );
     expect(fingerprintOf(overflowed)).not.toEqual(
-      fingerprintOf(execaError({ command, signal: 'SIGTERM' }))
+      fingerprintOf(execaError({ command, signal: 'SIGKILL' }))
     );
   });
 
@@ -101,10 +179,138 @@ describe('filterErrorEvent', () => {
     );
   });
 
+  it('redacts every logger secret everywhere in the event', () => {
+    const token = 'ghp_notARealToken';
+    const userToken = 'notARealUserToken';
+    const logger = log.createLogger();
+    logger.setSecrets([token, userToken]);
+    onTestFinished(() => logger.setSecrets([]));
+    // Sentry's own scope objects reference each other, so scrubbing them would never finish.
+    const scope: Record<string, unknown> = {};
+    scope.self = scope;
+
+    const actual = filterErrorEvent({
+      type: undefined,
+      message: `failed with ${token}`,
+      exception: { values: [{ value: `Invalid --project-token '${token}'` }] },
+      breadcrumbs: [{ category: 'console', message: `Invalid --project-token '${token}'` }],
+      extra: { argv: ['-t', token, '--user-token', userToken] },
+      sdkProcessingMetadata: { scope },
+    });
+
+    expect(actual).toMatchObject({
+      message: 'failed with <redacted>',
+      exception: { values: [{ value: "Invalid --project-token '<redacted>'" }] },
+      breadcrumbs: [{ message: "Invalid --project-token '<redacted>'" }],
+      extra: { argv: ['-t', '<redacted>', '--user-token', '<redacted>'] },
+    });
+    expect(actual.sdkProcessingMetadata?.scope).toBe(scope);
+  });
+
+  it('redacts token-shaped strings the CLI was not given, and nothing else', () => {
+    // Built at runtime so secret scanners don't flag fake tokens in the source. Each prefix gets a
+    // 36-character body, as GitHub and npm tokens have; Chromatic project tokens have 15.
+    const body = 'a1B2'.repeat(9);
+    const prefixed = ['ghp_', 'gho_', 'ghu_', 'ghs_', 'ghr_', 'npm_', 'chp_'].map((p) => p + body);
+    const project = `chpt_${'0f'.repeat(7)}a`;
+    const fineGrained = `github_pat_11${body.slice(0, 20)}_${body}${body.slice(0, 23)}`;
+    const [github, app] = prefixed;
+    const untouched = [
+      'npm_config_registry=https://registry.npmjs.org/',
+      'GITHUB_TOKEN NPM_TOKEN ghp_short npm_abcdefghijk',
+      '/home/runner/work/my-app/node_modules/.cache',
+      'git rev-list 0123456789abcdef0123456789abcdef01234567',
+      'https://index.chromatic.com/graphql?appId=abc123',
+    ].join(' ');
+
+    const actual = filterErrorEvent({
+      type: undefined,
+      message: `${untouched} ${prefixed.join(' ')}`,
+      exception: {
+        values: [{ value: `Command failed: NPM_TOKEN=${prefixed[5]} yarn build ${github}` }],
+      },
+      // ANSI codes run straight into the token, so a word boundary before it would miss it.
+      breadcrumbs: [{ message: `\u001B[1m${app}\u001B[22m`, data: { arguments: [fineGrained] } }],
+      extra: { env: `CHROMATIC_PROJECT_TOKEN=${project}` },
+    });
+
+    expect(actual).toMatchObject({
+      message: `${untouched} ${prefixed.map(() => '<redacted>').join(' ')}`,
+      exception: {
+        values: [{ value: 'Command failed: NPM_TOKEN=<redacted> yarn build <redacted>' }],
+      },
+      breadcrumbs: [
+        { message: '\u001B[1m<redacted>\u001B[22m', data: { arguments: ['<redacted>'] } },
+      ],
+      extra: { env: 'CHROMATIC_PROJECT_TOKEN=<redacted>' },
+    });
+    expect(filterBreadcrumb({ category: 'console', message: `${untouched} ${app}` })).toEqual({
+      category: 'console',
+      message: `${untouched} <redacted>`,
+    });
+  });
+
+  it('leaves frame paths, the fingerprint, and the release to configured secrets only', () => {
+    // A name that only looks like a token, such as a package folder, must keep grouping and
+    // source maps working; a real token in a tag or message is still redacted.
+    const name = `npm_${'a1B2'.repeat(9)}`;
+    const path = `/work/node_modules/${name}/index.js`;
+    const otherPath = `/work/${name}/cli.js`;
+    const secret = 'notARealProjectToken';
+    const logger = log.createLogger();
+    logger.setSecrets([secret]);
+    onTestFinished(() => logger.setSecrets([]));
+
+    const actual = filterErrorEvent({
+      type: undefined,
+      release: `${name}@${secret}`,
+      dist: name,
+      fingerprint: ['bail', name, secret],
+      tags: { index_url: `ftp://localhost/${name}` },
+      contexts: { env: { url: `ftp://localhost/${name}` } },
+      exception: {
+        values: [
+          { value: 'no stack' },
+          {
+            value: `failed in ${name}`,
+            stacktrace: {
+              frames: [
+                { filename: path, abs_path: `${path}?${secret}`, function: name, lineno: 1 },
+                { filename: otherPath, context_line: `const token = '${name}';` },
+              ],
+            },
+          },
+        ],
+      },
+    });
+
+    expect(actual).toMatchObject({
+      release: `${name}@<redacted>`,
+      dist: name,
+      fingerprint: ['bail', name, '<redacted>'],
+      tags: { index_url: 'ftp://localhost/<redacted>' },
+      contexts: { env: { url: 'ftp://localhost/<redacted>' } },
+      exception: {
+        values: [
+          { value: 'no stack' },
+          {
+            value: 'failed in <redacted>',
+            stacktrace: {
+              frames: [
+                { filename: path, abs_path: `${path}?<redacted>`, function: '<redacted>' },
+                { filename: otherPath, context_line: "const token = '<redacted>';" },
+              ],
+            },
+          },
+        ],
+      },
+    });
+  });
+
   it('leaves other errors and fingerprints set at capture to the default grouping', () => {
-    const gitError = execaError({ command: 'git ls-files', exitCode: 143 });
+    const gitError = execaError({ command: 'git ls-files', exitCode: 137 });
     expect(fingerprintOf(new Error('git ls-files failed'))).toBeUndefined();
-    expect(fingerprintOf({ command: 'git ls-files', exitCode: 143 })).toBeUndefined();
+    expect(fingerprintOf({ command: 'git ls-files', exitCode: 137 })).toBeUndefined();
     expect(fingerprintOf(execaError({ command: 'yarn install', exitCode: 1 }))).toBeUndefined();
     expect(fingerprintOf(gitError, { fingerprint: ['bail'] } as Sentry.ErrorEvent)).toEqual([
       'bail',
@@ -133,5 +339,84 @@ describe('filterBreadcrumb', () => {
       message: '',
     });
     expect(actual).toBeNull();
+  });
+});
+
+// Reads the options a fresh import passes to `Sentry.init`, without starting a client that would
+// send sessions. Published releases are built with SENTRY_ENVIRONMENT=production.
+const initOptions = async (variables: Record<string, string | undefined>) => {
+  const init = vi.fn();
+  vi.resetModules();
+  vi.doMock('@sentry/node', () => ({ ...Sentry, init }));
+  // Reuse the logger, which adds a process listener each time it loads.
+  vi.doMock('./lib/log', () => log);
+  for (const [name, value] of Object.entries(variables)) vi.stubEnv(name, value);
+  onTestFinished(() => {
+    vi.doUnmock('@sentry/node');
+    vi.doUnmock('./lib/log');
+    vi.unstubAllEnvs();
+  });
+  await import('./errorMonitoring');
+  const { enabled, environment } = init.mock.calls[0][0];
+  return { enabled, environment };
+};
+
+describe('Sentry.init', () => {
+  const release = { SENTRY_ENVIRONMENT: 'production', DISABLE_ERROR_MONITORING: undefined };
+
+  it.each([undefined, 'https://chromatic.com', 'https://acme.chromatic.com/'])(
+    'reports a published release to production Chromatic (%s) as production',
+    async (CHROMATIC_INDEX_URL) => {
+      expect(await initOptions({ ...release, CHROMATIC_INDEX_URL })).toEqual({
+        enabled: true,
+        environment: 'production',
+      });
+    }
+  );
+
+  it.each([
+    'https://index.staging-chromatic.com',
+    'https://index.dev-chromatic.com',
+    'https://chromatic-www-pr-1234.herokuapp.com',
+    'http://127.0.0.1:9',
+    'https://chromatic.com.example.org',
+    'index',
+    '',
+  ])('turns Sentry off for a published release pointed at %j', async (CHROMATIC_INDEX_URL) => {
+    expect(await initOptions({ ...release, CHROMATIC_INDEX_URL })).toEqual({
+      enabled: false,
+      environment: 'development',
+    });
+  });
+
+  it('turns Sentry off for a development build, even against production Chromatic', async () => {
+    const development = { ...release, SENTRY_ENVIRONMENT: 'development' };
+    expect(await initOptions(development)).toEqual({ enabled: false, environment: 'development' });
+    // Only `false` opts in.
+    expect(await initOptions({ ...development, DISABLE_ERROR_MONITORING: '0' })).toEqual({
+      enabled: false,
+      environment: 'development',
+    });
+  });
+
+  it('reports our own runs with DISABLE_ERROR_MONITORING=false, as development', async () => {
+    const optIn = { DISABLE_ERROR_MONITORING: 'false' };
+    expect(await initOptions({ ...release, ...optIn, SENTRY_ENVIRONMENT: 'development' })).toEqual({
+      enabled: true,
+      environment: 'development',
+    });
+    expect(
+      await initOptions({ ...release, ...optIn, CHROMATIC_INDEX_URL: 'http://127.0.0.1:9' })
+    ).toEqual({ enabled: true, environment: 'development' });
+  });
+
+  it('turns Sentry off for a customer run with DISABLE_ERROR_MONITORING=true', async () => {
+    expect(
+      await initOptions({
+        ...release,
+        DISABLE_ERROR_MONITORING: 'true',
+        CHROMATIC_INDEX_URL: undefined,
+      })
+    ).toEqual({ enabled: false, environment: 'production' });
   });
 });

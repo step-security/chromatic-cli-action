@@ -63,7 +63,9 @@ There is no config-directory sweep, so the manifest's `storybookConfigFiles` det
 
 `--playwright` and `--cypress` builds skip TurboSnap 2.0 entirely. They report no module graph, so their generated story files reach no tracked files and would hash the same on every build.
 
-A Vitest build has the same problem when the tests ran without `chromaticPlugin({ turboSnap: true })`: the package then writes no stats, and the story files import nothing. `buildManifest` refuses any E2E build where no story file reaches a tracked file, so TurboSnap 1.0 decides it instead, and 1.0 fails the build with a message that asks for `turboSnap: true`, unless the package itself changed (see [E2E package upgrades](#e2e-package-upgrades)).
+A Vitest build has the same problem when the tests ran without `chromaticPlugin({ turboSnap: true })`. With `@chromatic-com/vitest` 1.0.x, the stats still listed every story file, and the ones from projects without the option imported nothing. From 1.1.0, the reporter's stats leave those stories out, and with no project instrumented they are `{"modules":[]}`; only the build's `index.json` names them. `buildManifest` refuses any E2E build where even one story file reaches no tracked file, or where `index.json` lists a story file on disk that the stats lack, unless `--untraced` matches it, and names those stories. TurboSnap 1.0 then decides the build. When no project has the option and 1.0 traces the build, it fails the build with a message that asks for `turboSnap: true`, unless the package itself changed (see [E2E package upgrades](#e2e-package-upgrades)). When some projects have it, 1.0 traces the graph it has, so it can still miss changes to the other projects' tests. The refusal is a configuration error, so it is not reported to Sentry. When the build uses TurboSnap, the CLI warns instead, listing the stories and asking for `turboSnap: true` in their projects; nothing else about the build changes. The warning's title, "TurboSnap found Vitest stories without instrumentation", is fixed so logs can be searched for it. The CLI log uploads to S3 only with a published build, since `shouldUploadMetadata` in `node-src/index.ts` needs the build's `storybookUrl`. A build that bypasses every snapshot, such as one whose only change was to an uninstrumented project's test, or that fails before publishing never reaches S3, so S3 logs undercount this warning. CI logs and `--log-file` always have it.
+
+`--untraced` cuts edges before this check, so it is not a plain reachability test on the uncut graph. A story passes when it reaches a file with a content hash or a file the user untraced, since that is where the user chose to stop tracing. A story file the user untraced is not checked at all, so its hash stays constant by the user's choice, even when its project lacks `turboSnap: true`.
 
 Known gap, as of `@chromatic-com/vitest` 1.0.x: the package numbers its `.stories.json` files in the order tests finish, so the same test can get a different key on the next run. The index compares a story's hash under the same key in both builds, so a renamed key recaptures that story. That over-captures; it never skips a change.
 
@@ -124,12 +126,14 @@ What moves and what it costs:
 
 | Change | Moves | Effect on the first build after upgrading |
 |---|---|---|
-| The shared content-hash or roll-up format | All entries using that format | Full recapture if a config entry moves, otherwise the affected stories |
-| How file paths are named in a roll-up | Any roll-up containing an affected path | Full recapture if any config entry moves, otherwise the affected stories. For `storyFiles` keys, see [the contract above](#story-file-keys-are-a-cross-repo-contract) |
-| Which files land in a `storybookConfigHashes` entry | That entry, for projects with affected inputs | Full recapture |
-| Which files land in a story subtree, or what the skip rule skips | Affected story and/or config entries; a file can move between them | Full recapture if a config entry moves, otherwise the affected stories |
-| Adding, removing, or renaming a `storybookConfigHashes` key | The config map | Full recapture |
+| The shared content-hash or roll-up format | All entries using that format | TurboSnap 1.0 decides the build if a config entry moves, otherwise the affected stories recapture |
+| How file paths are named in a roll-up | Any roll-up containing an affected path | TurboSnap 1.0 decides the build if any config entry moves, otherwise the affected stories recapture. For `storyFiles` keys, see [the contract above](#story-file-keys-are-a-cross-repo-contract) |
+| Which files land in a `storybookConfigHashes` entry | That entry, for projects with affected inputs | TurboSnap 1.0 decides the build |
+| Which files land in a story subtree, or what the skip rule skips | Affected story and/or config entries; a file can move between them | TurboSnap 1.0 decides the build if a config entry moves, otherwise the affected stories recapture |
+| Adding, removing, or renaming a `storybookConfigHashes` key | The config map | TurboSnap 1.0 decides the build |
 | How the debug detail is written to `turbosnap-manifest.json` (format, ordering, which entries it lists) | Nothing | None |
+
+When a config entry moves, no ancestor's configuration matches, so the index bails with `NO_ANCESTOR_CONFIGURATION_MATCH` and TurboSnap 1.0 decides the build. 1.0 skips a build with nothing to test, so the bail repeats until a build captures something.
 
 When making one of these changes:
 

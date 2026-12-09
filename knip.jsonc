@@ -9,6 +9,13 @@
   // tests, stories, frames, or the helpers only they use. An export used only by those fails it.
   "project": [
     "**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts}!",
+<<<<<<< 24607338cb982feca1c15cfad6b4487f7c1b43ed
+=======
+    // Release and e2e tooling that only CI runs.
+    "!{scripts,e2e}/**!",
+    // Agent tooling, such as the verify skill's scripts, which the package never ships.
+    "!.agents/**!",
+>>>>>>> d36a2112587f05ae40d6a7f176777cb3113efeec
     "!**/__fixtures__/**!",
     "!**/__mocks__/**!",
     "!**/*.fake.ts!",

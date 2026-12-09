@@ -133,6 +133,49 @@ describe('uploadProject', () => {
     expect(ctx.uploadedFiles).toBe(2);
   });
 
+  it('fails with the file that did not upload, keeping the upload error as the cause', async () => {
+    const client = { runQuery: vi.fn() };
+    client.runQuery.mockReturnValue({
+      uploadBuild: {
+        info: {
+          sentinelUrls: [],
+          targets: [
+            {
+              contentType: 'text/html',
+              filePath: 'index.html',
+              formAction: 'https://s3.amazonaws.com/presigned?index.html',
+              formFields: {},
+            },
+          ],
+        },
+        userErrors: [],
+      },
+    });
+    createReadStreamMock.mockReturnValue({ pipe: vi.fn() } as any);
+    const uploadError = new Error('socket hang up');
+    const failingHttp = { fetch: vi.fn().mockRejectedValue(uploadError) };
+
+    const ctx = {
+      client,
+      env: { ...environment, CHROMATIC_RETRIES: 0 },
+      log,
+      http: failingHttp,
+      sourceDir: '/static/',
+      options: {},
+      fileInfo: {
+        lengths: [{ knownAs: 'index.html', contentLength: 42 }],
+        paths: ['index.html'],
+        total: 42,
+      },
+      announcedBuild: { id: '1' },
+    } as any;
+
+    await expect(runUpload(ctx)).rejects.toMatchObject({
+      message: 'Failed to upload /static/index.html',
+      cause: uploadError,
+    });
+  });
+
   it('calls experimental_onTaskProgress with progress', async () => {
     const client = { runQuery: vi.fn() };
     client.runQuery.mockReturnValue({
@@ -1330,6 +1373,52 @@ describe('uploadProject', () => {
       // After fallback completes, counts reflect the retry upload only
       expect(ctx.uploadedFiles).toBe(1);
       expect(ctx.uploadedBytes).toBe(42);
+    });
+
+    it('fails as a user error without retrying when the index rejects the files', async () => {
+      const client = { runQuery: vi.fn() };
+      client.runQuery.mockReturnValue({
+        uploadBuild: {
+          userErrors: [
+            {
+              __typename: 'MaxFileCountExceededError',
+              message: 'Too many files',
+              maxFileCount: 1,
+              fileCount: 2,
+            },
+          ],
+        },
+      });
+
+      const ctx = {
+        client,
+        env: environment,
+        log: new TestLogger(),
+        http,
+        sourceDir: '/static/',
+        options: {},
+        fileInfo: {
+          lengths: [
+            { knownAs: 'iframe.html', contentLength: 42 },
+            { knownAs: 'index.html', contentLength: 42 },
+          ],
+          paths: ['iframe.html', 'index.html'],
+          hashes: { 'iframe.html': 'hash1', 'index.html': 'hash2' },
+          total: 84,
+        },
+        announcedBuild: { id: '1' },
+      } as any;
+
+      await expect(runUpload(ctx)).rejects.toMatchObject({
+        name: 'TaskFailure',
+        exitCode: 255,
+        userError: true,
+      });
+      expect(client.runQuery).toHaveBeenCalledTimes(1);
+      expect(ctx.log.errors).toEqual([
+        expect.stringContaining('Attempted to upload too many files'),
+      ]);
+      expect(ctx.log.warnings).toEqual([]);
     });
   });
 });
