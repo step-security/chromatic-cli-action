@@ -6,7 +6,7 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-// The CLI and Action bundles' baked-in Sentry environment, which decides whether they report.
+// The Action bundle's baked-in Sentry environment, which decides whether they report.
 const sentryEnvironments = async () => {
   if (typeof config !== 'function')
     throw new Error('tsdown.config.ts no longer exports a function');
@@ -19,12 +19,12 @@ const sentryEnvironments = async () => {
 it('builds production bundles only when the release scripts set SENTRY_RELEASE', async () => {
   vi.stubEnv('CI', 'true');
   vi.stubEnv('SENTRY_RELEASE', undefined);
-  expect(await sentryEnvironments()).toEqual(['development', 'development']);
+  expect(await sentryEnvironments()).toEqual(['development']);
 
   vi.stubEnv('SENTRY_RELEASE', '18.15.7--canary.1234.5678.0');
-  expect(await sentryEnvironments()).toEqual(['production', 'production']);
+  expect(await sentryEnvironments()).toEqual(['production']);
 
   // A manual release build outside CI is a release too.
   vi.stubEnv('CI', undefined);
-  expect(await sentryEnvironments()).toEqual(['production', 'production']);
+  expect(await sentryEnvironments()).toEqual(['production']);
 });

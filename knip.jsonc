@@ -1,21 +1,12 @@
 {
   "$schema": "https://unpkg.com/knip@6/schema-jsonc.json",
   // Knip infers entry files from package.json, tsdown, vitest, Storybook, and the GitHub workflows,
-  // so this only lists what it can't infer. The published API needs no config: tsdown's entries
-  // (bin-src/register.js, node-src/index.ts for `chromatic/node`, action-src/register.js) and the
-  // isChromatic files in package.json `exports` are entry files, and knip never reports exports of
-  // entry files or anything they re-export.
+  // so this only lists what it can't infer. The action's entry is action-src/register.js, which
+  // tsdown builds.
   // `knip --production` (also run in CI) analyzes only the `!` patterns: the code we ship, without
   // tests, stories, frames, or the helpers only they use. An export used only by those fails it.
   "project": [
     "**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts}!",
-<<<<<<< 24607338cb982feca1c15cfad6b4487f7c1b43ed
-=======
-    // Release and e2e tooling that only CI runs.
-    "!{scripts,e2e}/**!",
-    // Agent tooling, such as the verify skill's scripts, which the package never ships.
-    "!.agents/**!",
->>>>>>> d36a2112587f05ae40d6a7f176777cb3113efeec
     "!**/__fixtures__/**!",
     "!**/__mocks__/**!",
     "!**/*.fake.ts!",

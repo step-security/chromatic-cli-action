@@ -24,6 +24,8 @@ vi.mock('@sentry/node', () => ({ captureException: vi.fn(), flush: () => Promise
 vi.mock('../node-src/errorMonitoring', () => ({}));
 vi.mock('../node-src/lib/installedPackages', () => ({ allowPnpRuntime: vi.fn() }));
 vi.mock('../node-src', () => ({ run: mocks.runNode }));
+// The StepSecurity subscription check calls an external API, which these tests must not reach.
+vi.mock('./subscription', () => ({ validateSubscription: vi.fn() }));
 
 const git = (cwd: string, ...arguments_: string[]) =>
   execFileSync('git', arguments_, { cwd, encoding: 'utf8' }).trim();

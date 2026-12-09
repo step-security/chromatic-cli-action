@@ -33,7 +33,7 @@ const isStatsFlagSupported = (storybook?: Context['storybook']) => {
  *
  * @returns The flag.
  */
-export const getStatsFlag = (storybook?: { version?: string }) => {
+const getStatsFlag = (storybook?: { version?: string }) => {
   return storybook?.version && semver.gte(semver.coerce(storybook.version) || '0.0.0', '8.5.0')
     ? '--stats-json'
     : '--webpack-stats-json';

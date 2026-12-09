@@ -349,9 +349,7 @@ describe('resolveConfigFileName', () => {
     mockedReadFile.mockReturnValue(JSON.stringify({ onlyChange: true, untracedFiles: ['a'] }));
     const result = getConfiguration('test.file');
 
-    await expect(result).rejects.toThrow(
-      "Unrecognized key(s) in object: 'onlyChange', 'untracedFiles'"
-    );
+    await expect(result).rejects.toThrow('Unrecognized keys: "onlyChange", "untracedFiles"');
     await expect(result).rejects.toThrow('- onlyChange: Did you mean onlyChanged?');
     // untraced is 5 deletions away
     await expect(result).rejects.not.toThrow('untracedFiles:');

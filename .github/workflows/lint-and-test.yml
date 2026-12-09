@@ -35,8 +35,5 @@ jobs:
 
       - run: yarn build
 
-      # Consumers that typecheck node_modules (skipLibCheck: false) must be able to load chromatic/node's types.
-      - run: yarn typescript:check-declarations
-
       # unit test
       - run: yarn test

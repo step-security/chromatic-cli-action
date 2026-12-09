@@ -30,6 +30,9 @@ import { viewLayers } from './viewLayers';
  * build script from.
  *
  * @returns The config directory and static directories the build script names, if any.
+ *
+ * @internal Exported only for its unit tests, which feed it each shape of build script without a
+ *   fixture project.
  */
 export function findConfigFlags({
   buildScriptName,

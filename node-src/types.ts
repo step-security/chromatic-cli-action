@@ -653,7 +653,11 @@ type TurboSnapChangedPackageFilesSubreason =
   | 'nodeModulesMissingInStats';
 
 type TurboSnapInvalidChangedFilesSubreason =
-  'ancestorMissing' | 'baselineDirty' | 'replacementFailed' | 'networkError' | 'gitCommandFailed';
+  | 'ancestorMissing'
+  | 'baselineDirty'
+  | 'replacementFailed'
+  | 'networkError'
+  | 'gitCommandFailed';
 
 type TurboSnapChangedStorybookFilesSubreason =
   // The allowlisted config file that changed.
@@ -748,5 +752,3 @@ export type TurboSnapOutcome =
 
 // Mirrors the TurboSnap status values defined by the backend.
 export type TurboSnapStatus = 'APPLIED' | 'BAILED' | 'UNAVAILABLE' | 'UNUSED';
-
-export { type Configuration } from './lib/getConfiguration';

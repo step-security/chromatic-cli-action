@@ -10,7 +10,13 @@ export interface ValidateIosArtifactInput {
 
 // Any key can hold any plist type, so check the type of each value before using it.
 type PlistValue =
-  string | number | boolean | Date | Buffer | PlistValue[] | { [key: string]: PlistValue };
+  | string
+  | number
+  | boolean
+  | Date
+  | Buffer
+  | PlistValue[]
+  | { [key: string]: PlistValue };
 
 interface InfoPlist {
   CFBundleSupportedPlatforms?: PlistValue;

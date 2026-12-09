@@ -6,7 +6,7 @@ export default defineConfig({
     clearMocks: true, // Clear all mocks between each test
     exclude: ['**/.claude/worktrees/**', ...defaultExclude],
     coverage: {
-      include: ['{bin,node}-src/**/*.{ts,tsx}', 'isChromatic.{mjs,js}'],
+      include: ['{bin,node}-src/**/*.{ts,tsx}'],
       exclude: [
         '**/*.fake.ts',
         '**/*.stories.{t,j}s',

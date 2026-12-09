@@ -212,14 +212,8 @@ Sentry.init({
   sampleRate: 1,
   environment: isCustomerRun ? 'production' : 'development',
   enabled:
-<<<<<<< 24607338cb982feca1c15cfad6b4487f7c1b43ed
-    process.env.DISABLE_ERROR_MONITORING !== 'true' &&
-    process.env.SENTRY_ENVIRONMENT !== 'development',
-=======
     process.env.DISABLE_ERROR_MONITORING === 'false' ||
     (process.env.DISABLE_ERROR_MONITORING !== 'true' && isCustomerRun),
-  enableTracing: false,
->>>>>>> d36a2112587f05ae40d6a7f176777cb3113efeec
   integrations: [],
   initialScope: {
     tags: {

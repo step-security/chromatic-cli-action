@@ -50,7 +50,7 @@ export default async function checkForUpdates(ctx: Context) {
  * @returns The `latest` dist-tag as the registry returned it, which may not be a valid version,
  * and when each version was published, as ISO dates by version, if the registry says.
  */
-export async function fetchReleases(ctx: Pick<Context, 'http' | 'log' | 'pkg'>) {
+async function fetchReleases(ctx: Pick<Context, 'http' | 'log' | 'pkg'>) {
   const registryUrl = await spawn(['config', 'get', 'registry']).catch(
     () => 'https://registry.npmjs.org/'
   );

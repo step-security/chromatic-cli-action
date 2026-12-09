@@ -72,7 +72,7 @@ export function ensurePnpRuntime(fromDirectory: string, log: Logger): PnpRuntime
  *
  * @returns The path of the nearest `.pnp.cjs`, or undefined when there's none.
  */
-export function findPnpFile(directory: string): string | undefined {
+function findPnpFile(directory: string): string | undefined {
   for (let current = directory; ; current = path.dirname(current)) {
     const pnpFile = path.join(current, '.pnp.cjs');
     if (existsSync(pnpFile)) return pnpFile;

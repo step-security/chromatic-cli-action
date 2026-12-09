@@ -66,7 +66,7 @@ import skipNoProjectToken from './ui/messages/warnings/skipNoProjectToken';
 // Make keys of `T` outside of `R` optional.
 type AtLeast<T, R extends keyof T> = Partial<T> & Pick<T, R>;
 
-export type { Configuration, Context, Flags, Options, TaskName } from './types';
+export type { Context, Flags, Options } from './types';
 
 export type InitialContext = Omit<
   AtLeast<
@@ -147,6 +147,9 @@ export async function run({
  * @param initialContext The context set when executing the CLI.
  *
  * @returns A promise that resolves when all steps are completed.
+ *
+ * @internal Exported only for its unit tests, which run a whole build against mocked tasks. `run` is the
+ *   entry point.
  */
 // TODO: refactor this function
 // eslint-disable-next-line complexity, max-statements
@@ -248,6 +251,8 @@ function shouldWriteDiagnosticsFile(ctx: Context): boolean {
  * @param ctx The context set when executing the CLI.
  *
  * @returns True if metadata files should be uploaded.
+ *
+ * @internal Exported only for its unit tests, which check each combination of options on its own.
  */
 export function shouldUploadMetadata(ctx: Context): boolean {
   // Don't upload if we don't have a valid URL to S3
@@ -425,7 +430,7 @@ async function runBuild(ctx: Context) {
   }
 }
 
-export interface GitInfo {
+interface GitInfo {
   slug: string;
   branch: string;
   commit: string;
@@ -450,6 +455,9 @@ export interface GitInfo {
  * set, applies to every git command.
  *
  * @returns Any git information we were able to gather.
+ *
+ * @internal Exported only for its unit tests, which feed it git failures that a real repository
+ *   rarely produces.
  */
 export async function getGitInfo(
   deps: Pick<Context, 'log'> & { options?: { gitTimeout?: number } }
@@ -490,8 +498,3 @@ export async function getGitInfo(
     cloneFilter,
   };
 }
-
-export { getConfiguration } from './lib/getConfiguration';
-export { createLogger } from './lib/log';
-export { type Logger } from './lib/log';
-export { share, type ShareOptions, type ShareOutput } from './share';
