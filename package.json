@@ -61,7 +61,7 @@
     "meow": "^14.1.0",
     "no-proxy": "^1.0.3",
     "node-ask": "^1.0.1",
-    "node-fetch": "3.2.10",
+    "node-fetch": "3.3.2",
     "p-limit": "7.3.3",
     "picocolors": "^1.1.1",
     "picomatch": "4.0.7",
